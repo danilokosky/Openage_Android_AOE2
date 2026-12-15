@@ -19,6 +19,28 @@ data class DecodedSldFrame(
 ) {
     fun toAndroidBitmap(): Bitmap =
         Bitmap.createBitmap(argbPixels, width, height, Bitmap.Config.ARGB_8888)
+
+    /**
+     * Returns a horizontally mirrored copy of this frame with adjusted hotspotX (for mirrored Genie angles).
+     */
+    fun mirrorHorizontal(): DecodedSldFrame {
+        val mirrored = IntArray(width * height)
+        for (y in 0 until height) {
+            val row = y * width
+            for (x in 0 until width) {
+                mirrored[row + (width - 1 - x)] = argbPixels[row + x]
+            }
+        }
+        return DecodedSldFrame(
+            width = width,
+            height = height,
+            hotspotX = width - hotspotX,
+            hotspotY = hotspotY,
+            frameCount = frameCount,
+            argbPixels = mirrored,
+            hasShadow = hasShadow
+        )
+    }
 }
 
 /**
@@ -31,15 +53,11 @@ data class DecodedSldBatch(
 
 /**
  * Pure Kotlin AoE2:DE SLD v4 sprite decoder ported directly from openage's SLD specification
- * (`openage/convert/value_object/read/media/sld.pyx`).
+ * (`openage/convert/value_object/read/media/sld.pyx` & `doc/media/sld-files.md`).
  *
- * Supports:
- * - SLDX header & variable header_size
- * - Frame headers with canvas dimensions & hotspots
- * - MAIN (BC1) layer, SHADOW (BC4) layer, PLAYERCOLOR (BC4) mask layer
- * - Inter-frame delta block reuse (`flag0 & 0x80`) across MAIN, SHADOW, and PLAYERCOLOR
- * - Real-time faction playercolor tinting & authentic ground shadow compositing
- * - Single-pass multi-frame batch decoding for smooth directional unit animations
+ * Uses flat contiguous `IntArray` block storage (eliminating hundreds of thousands of per-block
+ * heap allocations on large 32-angle cavalry SLD sheets) and exact signed int16 hotspots,
+ * ceiling block strides, and `Math.floorDiv` negative offset deltas.
  */
 object SldDecoder {
     private const val LAYER_MAIN = 0x01
@@ -51,11 +69,14 @@ object SldDecoder {
     private class DecodedLayerBlocks(
         val width: Int,
         val height: Int,
+        val wBlocks: Int,
+        val hBlocks: Int,
         val offsetX: Int,
         val offsetY: Int,
         val hotspotX: Int,
         val hotspotY: Int,
-        val blocks: Array<IntArray> // each block is 16 ARGB pixels (BC1) or 16 intensity values 0..255 (BC4)
+        // Flat contiguous buffer: block `b` occupies indices `[b * 16 .. b * 16 + 15]`
+        val blockPixels: IntArray
     )
 
     fun peekFrameCount(file: File): Int {
@@ -88,9 +109,11 @@ object SldDecoder {
         includeShadow: Boolean = true
     ): DecodedSldFrame? {
         if (!file.isFile || file.length() < 16L) return null
-        return runCatching {
+        return try {
             decode(file.readBytes(), targetFrameIndex, playerColorArgb, includeShadow)
-        }.getOrNull()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun decode(
@@ -113,9 +136,11 @@ object SldDecoder {
         includeShadow: Boolean = true
     ): DecodedSldBatch? {
         if (!file.isFile || file.length() < 16L || targetIndices.isEmpty()) return null
-        return runCatching {
+        return try {
             decodeFrames(file.readBytes(), targetIndices, playerColorArgb, includeShadow)
-        }.getOrNull()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun decodeFrames(
@@ -154,12 +179,14 @@ object SldDecoder {
             LAYER_DAMAGE,
             LAYER_PLAYERCOLOR
         )
+        val bc1Palette = IntArray(4)
+        val bc4Table = IntArray(8)
 
         for (i in 0..maxTarget) {
             if (currentOffset + 12 > data.size) break
 
-            val canvasHotX = u16(data, currentOffset + 4)
-            val canvasHotY = u16(data, currentOffset + 6)
+            val canvasHotX = s16(data, currentOffset + 4)
+            val canvasHotY = s16(data, currentOffset + 6)
             val frameType = data[currentOffset + 8].toInt() and 0xFF
             val frameIndex = u16(data, currentOffset + 10)
             currentOffset += 12
@@ -181,45 +208,51 @@ object SldDecoder {
 
                 val startOffset = currentOffset
                 val layerLength = u32(data, currentOffset)
+                if (layerLength < 4 || startOffset + layerLength > data.size) {
+                    return DecodedSldBatch(frameCount, outFrames)
+                }
                 currentOffset += 4
 
                 when (layerFlag) {
                     LAYER_MAIN -> {
-                        if (currentOffset + 12 > data.size) return DecodedSldBatch(frameCount, outFrames)
-                        val offX1 = u16(data, currentOffset)
-                        val offY1 = u16(data, currentOffset + 2)
-                        val offX2 = u16(data, currentOffset + 4)
-                        val offY2 = u16(data, currentOffset + 6)
-                        val flag0 = data[currentOffset + 8].toInt() and 0xFF
-                        currentOffset += 10
+                        if (currentOffset + 12 <= data.size) {
+                            val offX1 = u16(data, currentOffset)
+                            val offY1 = u16(data, currentOffset + 2)
+                            val offX2 = u16(data, currentOffset + 4)
+                            val offY2 = u16(data, currentOffset + 6)
+                            val flag0 = data[currentOffset + 8].toInt() and 0xFF
+                            currentOffset += 10
 
-                        mainW = (offX2 - offX1).coerceAtLeast(0)
-                        mainH = (offY2 - offY1).coerceAtLeast(0)
-                        mainHotX = canvasHotX - offX1
-                        mainHotY = canvasHotY - offY1
-                        mainOffX = offX1
-                        mainOffY = offY1
+                            mainW = (offX2 - offX1).coerceAtLeast(0)
+                            mainH = (offY2 - offY1).coerceAtLeast(0)
+                            mainHotX = canvasHotX - offX1
+                            mainHotY = canvasHotY - offY1
+                            mainOffX = offX1
+                            mainOffY = offY1
 
-                        val cmdCount = u16(data, currentOffset)
-                        val cmdOffset = currentOffset + 2
-                        val dataOffset = cmdOffset + cmdCount * 2
-                        val prev = if ((flag0 and 0x80) != 0 && frameIndex > 0) prevMain else null
+                            val cmdCount = u16(data, currentOffset)
+                            val cmdOffset = currentOffset + 2
+                            val dataOffset = cmdOffset + cmdCount * 2
+                            val prev = if ((flag0 and 0x80) != 0 && (frameIndex > 0 || i > 0)) prevMain else null
 
-                        currentMain = decodeLayer(
-                            data = data,
-                            width = mainW,
-                            height = mainH,
-                            offsetX = offX1,
-                            offsetY = offY1,
-                            hotspotX = mainHotX,
-                            hotspotY = mainHotY,
-                            cmdCount = cmdCount,
-                            cmdOffset = cmdOffset,
-                            dataOffset = dataOffset,
-                            isBc4 = false,
-                            previous = prev
-                        )
-                        prevMain = currentMain
+                            currentMain = decodeLayer(
+                                data = data,
+                                width = mainW,
+                                height = mainH,
+                                offsetX = offX1,
+                                offsetY = offY1,
+                                hotspotX = mainHotX,
+                                hotspotY = mainHotY,
+                                cmdCount = cmdCount,
+                                cmdOffset = cmdOffset,
+                                dataOffset = dataOffset,
+                                isBc4 = false,
+                                previous = prev,
+                                bc1Palette = bc1Palette,
+                                bc4Table = bc4Table
+                            )
+                            prevMain = currentMain
+                        }
                     }
 
                     LAYER_SHADOW -> {
@@ -239,7 +272,7 @@ object SldDecoder {
                             val cmdCount = u16(data, currentOffset)
                             val cmdOffset = currentOffset + 2
                             val dataOffset = cmdOffset + cmdCount * 2
-                            val prev = if ((flag0 and 0x80) != 0 && frameIndex > 0) prevShadow else null
+                            val prev = if ((flag0 and 0x80) != 0 && (frameIndex > 0 || i > 0)) prevShadow else null
 
                             currentShadow = decodeLayer(
                                 data = data,
@@ -253,7 +286,9 @@ object SldDecoder {
                                 cmdOffset = cmdOffset,
                                 dataOffset = dataOffset,
                                 isBc4 = true,
-                                previous = prev
+                                previous = prev,
+                                bc1Palette = bc1Palette,
+                                bc4Table = bc4Table
                             )
                             prevShadow = currentShadow
                         }
@@ -270,7 +305,7 @@ object SldDecoder {
                             val cmdCount = u16(data, currentOffset)
                             val cmdOffset = currentOffset + 2
                             val dataOffset = cmdOffset + cmdCount * 2
-                            val prev = if ((flag0 and 0x80) != 0 && frameIndex > 0) prevPlayerColor else null
+                            val prev = if ((flag0 and 0x80) != 0 && (frameIndex > 0 || i > 0)) prevPlayerColor else null
 
                             currentPc = decodeLayer(
                                 data = data,
@@ -284,7 +319,9 @@ object SldDecoder {
                                 cmdOffset = cmdOffset,
                                 dataOffset = dataOffset,
                                 isBc4 = true,
-                                previous = prev
+                                previous = prev,
+                                bc1Palette = bc1Palette,
+                                bc4Table = bc4Table
                             )
                             prevPlayerColor = currentPc
                         }
@@ -381,7 +418,6 @@ object SldDecoder {
         val unionW = (maxX - minX).coerceAtLeast(1)
         val unionH = (maxY - minY).coerceAtLeast(1)
 
-        // Guard against corrupt oversized offsets
         if (unionW > 1024 || unionH > 1024) {
             return DecodedSldFrame(
                 width = mainLayer.width,
@@ -467,13 +503,14 @@ object SldDecoder {
         cmdOffset: Int,
         dataOffset: Int,
         isBc4: Boolean,
-        previous: DecodedLayerBlocks?
+        previous: DecodedLayerBlocks?,
+        bc1Palette: IntArray,
+        bc4Table: IntArray
     ): DecodedLayerBlocks {
         val wBlocks = (width + 3) / 4
         val hBlocks = (height + 3) / 4
         val totalBlocks = (wBlocks * hBlocks).coerceAtLeast(0)
-        val transparentBlock = IntArray(16)
-        val blocks = Array(totalBlocks) { transparentBlock }
+        val blockPixels = IntArray(totalBlocks * 16)
 
         var cOff = cmdOffset
         var dOff = dataOffset
@@ -485,32 +522,38 @@ object SldDecoder {
             val drawCount = data[cOff + 1].toInt() and 0xFF
             cOff += 2
 
-            for (s in 0 until skipCount) {
-                if (blockIdx >= totalBlocks) break
-                if (previous != null) {
-                    val prevIdx = mapPreviousBlockIndex(
-                        width,
-                        previous.width,
-                        previous.height,
-                        offsetX,
-                        offsetY,
-                        previous.offsetX,
-                        previous.offsetY,
-                        blockIdx
-                    )
-                    if (prevIdx in previous.blocks.indices) {
-                        blocks[blockIdx] = previous.blocks[prevIdx]
+            if (previous != null && skipCount > 0) {
+                val prevW = previous.wBlocks
+                val prevH = previous.hBlocks
+                val prevPixels = previous.blockPixels
+                val diffX = floorDiv4(offsetX - previous.offsetX)
+                val diffY = floorDiv4(offsetY - previous.offsetY)
+
+                for (s in 0 until skipCount) {
+                    if (blockIdx >= totalBlocks) break
+                    if (wBlocks > 0 && prevW > 0 && prevH > 0) {
+                        val b1x = blockIdx % wBlocks
+                        val b1y = blockIdx / wBlocks
+                        val b2x = b1x + diffX
+                        val b2y = b1y + diffY
+                        if (b2x in 0 until prevW && b2y in 0 until prevH) {
+                            val prevIdx = b2x + b2y * prevW
+                            System.arraycopy(prevPixels, prevIdx * 16, blockPixels, blockIdx * 16, 16)
+                        }
                     }
+                    blockIdx++
                 }
-                blockIdx++
+            } else {
+                blockIdx = (blockIdx + skipCount).coerceAtMost(totalBlocks)
             }
 
             for (d in 0 until drawCount) {
                 if (blockIdx >= totalBlocks || dOff + 8 > data.size) break
-                blocks[blockIdx] = if (isBc4) {
-                    decompressBc4Block(data, dOff)
+                val dstBase = blockIdx * 16
+                if (isBc4) {
+                    decompressBc4BlockInto(data, dOff, blockPixels, dstBase, bc4Table)
                 } else {
-                    decompressBc1Block(data, dOff)
+                    decompressBc1BlockInto(data, dOff, blockPixels, dstBase, bc1Palette)
                 }
                 dOff += 8
                 blockIdx++
@@ -520,100 +563,85 @@ object SldDecoder {
         return DecodedLayerBlocks(
             width = width,
             height = height,
+            wBlocks = wBlocks,
+            hBlocks = hBlocks,
             offsetX = offsetX,
             offsetY = offsetY,
             hotspotX = hotspotX,
             hotspotY = hotspotY,
-            blocks = blocks
+            blockPixels = blockPixels
         )
     }
 
-    private fun decompressBc1Block(data: ByteArray, offset: Int): IntArray {
+    private fun decompressBc1BlockInto(
+        data: ByteArray,
+        offset: Int,
+        dst: IntArray,
+        dstBase: Int,
+        palette: IntArray
+    ) {
         val c0 = u16(data, offset)
         val c1 = u16(data, offset + 2)
-        val palette = IntArray(4)
         DdsDecoder.fillBc1Palette(c0, c1, palette, allowAlpha = true)
 
-        val block = IntArray(16)
-        var outIdx = 0
+        var outIdx = dstBase
         for (row in 0 until 4) {
             var b = data[offset + 4 + row].toInt() and 0xFF
             for (col in 0 until 4) {
-                block[outIdx++] = palette[b and 0x3]
+                dst[outIdx++] = palette[b and 0x3]
                 b = b ushr 2
             }
         }
-        return block
     }
 
-    private fun decompressBc4Block(data: ByteArray, offset: Int): IntArray {
+    private fun decompressBc4BlockInto(
+        data: ByteArray,
+        offset: Int,
+        dst: IntArray,
+        dstBase: Int,
+        table: IntArray
+    ) {
         val a0 = data[offset].toInt() and 0xFF
         val a1 = data[offset + 1].toInt() and 0xFF
-        val table = IntArray(8)
         DdsDecoder.fillBc4Table(a0, a1, table)
 
-        val block = IntArray(16)
-        var outIdx = 0
+        var outIdx = dstBase
         var pos = offset + 2
         for (half in 0 until 2) {
             var indices = (data[pos].toInt() and 0xFF) or
                 ((data[pos + 1].toInt() and 0xFF) shl 8) or
                 ((data[pos + 2].toInt() and 0xFF) shl 16)
             for (i in 0 until 8) {
-                block[outIdx++] = table[indices and 0x7]
+                dst[outIdx++] = table[indices and 0x7]
                 indices = indices ushr 3
             }
             pos += 3
         }
-        return block
-    }
-
-    private fun mapPreviousBlockIndex(
-        width1: Int,
-        width2: Int,
-        height2: Int,
-        offset1X: Int,
-        offset1Y: Int,
-        offset2X: Int,
-        offset2Y: Int,
-        blockIdx1: Int
-    ): Int {
-        val w1Blocks = width1 / 4
-        val w2Blocks = width2 / 4
-        val h2Blocks = height2 / 4
-        if (w1Blocks <= 0 || w2Blocks <= 0 || h2Blocks <= 0) return -1
-
-        val b1x = blockIdx1 % w1Blocks
-        val b1y = blockIdx1 / w1Blocks
-        val diffX = (offset1X - offset2X) / 4
-        val diffY = (offset1Y - offset2Y) / 4
-        val b2x = b1x + diffX
-        val b2y = b1y + diffY
-        if (b2x < 0 || b2x >= w2Blocks || b2y < 0 || b2y >= h2Blocks) return -1
-        return b2x + b2y * w2Blocks
     }
 
     private fun blocksToArgb(layer: DecodedLayerBlocks): IntArray {
         val w = layer.width
         val h = layer.height
         val out = IntArray(w * h)
+        val pixels = layer.blockPixels
+        val totalBlocks = layer.wBlocks * layer.hBlocks
         var imgX = 0
         var imgY = 0
-        for (block in layer.blocks) {
-            var idx = 0
+        for (b in 0 until totalBlocks) {
+            var srcIdx = b * 16
             for (by in 0 until 4) {
                 val y = imgY + by
                 if (y >= h) {
-                    idx += 4
+                    srcIdx += 4
                     continue
                 }
                 val row = y * w
                 for (bx in 0 until 4) {
                     val x = imgX + bx
                     if (x < w) {
-                        out[row + x] = block[idx]
+                        out[row + x] = pixels[srcIdx]
                     }
-                    idx++
+                    srcIdx++
                 }
             }
             imgX += 4
@@ -624,6 +652,11 @@ object SldDecoder {
         }
         return out
     }
+
+    internal fun floorDiv4(value: Int): Int = value shr 2
+
+    private fun s16(data: ByteArray, offset: Int): Int =
+        ((data[offset].toInt() and 0xFF) or ((data[offset + 1].toInt() and 0xFF) shl 8)).toShort().toInt()
 
     private fun u16(data: ByteArray, offset: Int): Int =
         (data[offset].toInt() and 0xFF) or ((data[offset + 1].toInt() and 0xFF) shl 8)

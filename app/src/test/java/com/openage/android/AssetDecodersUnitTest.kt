@@ -5,6 +5,7 @@ import com.openage.android.engine.assets.ClassicPackDefaults
 import com.openage.android.engine.assets.DdsDecoder
 import com.openage.android.engine.assets.DecodedAudioFormat
 import com.openage.android.engine.assets.GenieDatLoader
+import com.openage.android.engine.assets.GenieGraphicMeta
 import com.openage.android.engine.assets.GoogleDriveUrlResolver
 import com.openage.android.engine.assets.LocalizationStore
 import com.openage.android.engine.assets.ScenarioAndRmsLoader
@@ -23,6 +24,7 @@ import com.openage.android.engine.gamestate.MapGenerator
 import com.openage.android.engine.gamestate.TerrainType
 import com.openage.android.engine.gamestate.UnitOrderType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -305,23 +307,259 @@ class AssetDecodersUnitTest {
     }
 
     @Test
-    fun spriteDirectionMathMapsIsometricCompassAndSubsamples240FrameUnits() {
-        // Angle 0 = South (+1, +1), 2 = West (-1, +1), 4 = North (-1, -1), 6 = East (+1, -1)
-        assertEquals(0, SpriteDirectionMath.worldFacingToAngleIndex(1f, 1f, 8))
-        assertEquals(2, SpriteDirectionMath.worldFacingToAngleIndex(-1f, 1f, 8))
-        assertEquals(4, SpriteDirectionMath.worldFacingToAngleIndex(-1f, -1f, 8))
-        assertEquals(6, SpriteDirectionMath.worldFacingToAngleIndex(1f, -1f, 8))
+    fun spriteDirectionMathMapsIsometricCompassAndPreventsCavalrySpinning() {
+        // AoE2:DE SLD starts at start_angle = 270 deg (East = +sx on screen) and steps clockwise:
+        // Angle 0 = East (+1, -1), 2 = South (+1, +1), 4 = West (-1, +1), 6 = North (-1, -1)
+        assertEquals(0, SpriteDirectionMath.worldFacingToAngleIndex(1f, -1f, 8))
+        assertEquals(2, SpriteDirectionMath.worldFacingToAngleIndex(1f, 1f, 8))
+        assertEquals(4, SpriteDirectionMath.worldFacingToAngleIndex(-1f, 1f, 8))
+        assertEquals(6, SpriteDirectionMath.worldFacingToAngleIndex(-1f, -1f, 8))
 
-        val plan = SpriteDirectionMath.planSampledFrames(
+        // 16-angle infantry (240 frames = 16 angles * 15 frames)
+        val infPlan = SpriteDirectionMath.planSampledFrames(
             totalFrameCount = 240,
             isDirectionalUnit = true,
             isAnimatedProp = false,
+            spriteNameHint = "u_inf_manatarms_walkA_x1.sld",
             maxAngles = 8,
             maxFramesPerAngle = 6
         )
-        assertEquals(8, plan.angleCount)
-        assertTrue(plan.isLooping)
-        assertEquals(48, plan.allUniqueIndices().size)
+        assertEquals(8, infPlan.angleCount)
+        assertTrue(infPlan.isLooping)
+        assertEquals(48, infPlan.allUniqueIndices().size)
+        for ((k, anglePlan) in infPlan.angles.withIndex()) {
+            val expectedStart = (k * 2) * 15
+            assertTrue(
+                "Infantry angle $k frames ${anglePlan.frameIndices} must stay inside [$expectedStart, ${expectedStart + 14}]",
+                anglePlan.frameIndices.all { it in expectedStart until (expectedStart + 15) }
+            )
+            assertFalse(anglePlan.mirrorHorizontal)
+        }
+
+        // 32-angle cavalry WITH authoritative DAT metadata (960 frames = 32 angles * 30 frames)
+        val cavMeta = GenieGraphicMeta(
+            filenameStem = "u_cav_scout_walka_x1",
+            frameCount = 30,
+            angleCount = 32,
+            frameRate = 0.03f,
+            mirroringMode = 0
+        )
+        val cavDatPlan = SpriteDirectionMath.planSampledFrames(
+            totalFrameCount = 960,
+            isDirectionalUnit = true,
+            isAnimatedProp = false,
+            graphicMeta = cavMeta,
+            spriteNameHint = "u_cav_scout_walkA_x1.sld",
+            maxAngles = 8,
+            maxFramesPerAngle = 8
+        )
+        assertEquals(8, cavDatPlan.angleCount)
+        for ((k, anglePlan) in cavDatPlan.angles.withIndex()) {
+            val rawAngle = k * 4 // 0, 4, 8, 12, 16, 20, 24, 28
+            val expectedStart = rawAngle * 30
+            assertTrue(
+                "Cavalry DAT angle $k frames ${anglePlan.frameIndices} must stay inside [$expectedStart, ${expectedStart + 29}]",
+                anglePlan.frameIndices.all { it in expectedStart until (expectedStart + 30) }
+            )
+        }
+
+        // 32-angle cavalry WITHOUT DAT metadata (480 frames = 32 * 15) — heuristic must choose 32 angles, never 16 or 1!
+        val cavHeuristicPlan = SpriteDirectionMath.planSampledFrames(
+            totalFrameCount = 480,
+            isDirectionalUnit = true,
+            isAnimatedProp = false,
+            graphicMeta = null,
+            spriteNameHint = "u_cav_knight_walkA_x1.sld",
+            maxAngles = 8,
+            maxFramesPerAngle = 8
+        )
+        assertEquals(8, cavHeuristicPlan.angleCount)
+        for ((k, anglePlan) in cavHeuristicPlan.angles.withIndex()) {
+            val expectedStart = (k * 4) * 15
+            assertTrue(
+                "Cavalry heuristic angle $k frames ${anglePlan.frameIndices} must stay inside [$expectedStart, ${expectedStart + 14}]",
+                anglePlan.frameIndices.all { it in expectedStart until (expectedStart + 15) }
+            )
+        }
+
+        // 20-angle unit (300 frames = 20 * 15)
+        val twentyAnglePlan = SpriteDirectionMath.planSampledFrames(
+            totalFrameCount = 300,
+            isDirectionalUnit = true,
+            isAnimatedProp = false,
+            spriteNameHint = "u_inf_custom_walkA_x1.sld",
+            maxAngles = 8,
+            maxFramesPerAngle = 6
+        )
+        assertEquals(8, twentyAnglePlan.angleCount)
+        assertTrue(twentyAnglePlan.angles.first().frameIndices.all { it in 0 until 15 })
+
+        // Mirrored half+1 sheet: 9 stored angles -> 16 full angles (135 frames = 9 * 15)
+        val mirroredPlan = SpriteDirectionMath.planSampledFrames(
+            totalFrameCount = 135,
+            isDirectionalUnit = true,
+            isAnimatedProp = false,
+            spriteNameHint = "u_inf_mirrored_walkA_x1.sld",
+            maxAngles = 8,
+            maxFramesPerAngle = 6
+        )
+        assertEquals(8, mirroredPlan.angleCount)
+        assertFalse("Angle 0 (East) should not be mirrored", mirroredPlan.angles[0].mirrorHorizontal)
+        assertTrue("Angle 5 (rawAngle=10 >= 9) must be mirrored", mirroredPlan.angles[5].mirrorHorizontal)
+        assertTrue("Mirrored angle 5 must sample sourceAngle=6 (90..104)", mirroredPlan.angles[5].frameIndices.all { it in 90 until 105 })
+
+        // Odd non-divisible frame count (481 frames) must NEVER collapse to 1 direction and spin 360 degrees
+        val oddPlan = SpriteDirectionMath.planSampledFrames(
+            totalFrameCount = 481,
+            isDirectionalUnit = true,
+            isAnimatedProp = false,
+            spriteNameHint = "u_cav_scout_walkA_x1.sld",
+            maxAngles = 8,
+            maxFramesPerAngle = 8
+        )
+        assertEquals(8, oddPlan.angleCount)
+        assertTrue("Angle 0 must stay in first slice (0..14)", oddPlan.angles[0].frameIndices.all { it in 0 until 15 })
+    }
+
+    @Test
+    fun sldDecoderHandlesSignedHotspotsNegativeOffsetDeltaAndHorizontalMirror() {
+        // Frame 0: MAIN at offset (4, 0)..(8, 4) with pure blue BC1 block; negative canvas hotspot (-2, 6).
+        // Frame 1: MAIN shifted LEFT to offset (0, 0)..(8, 4) (offX1 - prev.offX1 = -4 -> floorDiv4 = -1),
+        // delta-reusing Frame 0's block into block index 1 (x=4..8) while skipping block 0 (out-of-bounds prev).
+        val out = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN)
+        out.put('S'.code.toByte()); out.put('L'.code.toByte()); out.put('D'.code.toByte()); out.put('X'.code.toByte())
+        out.putShort(4) // version
+        out.putShort(2) // frameCount
+        out.putShort(0) // unknown1
+        out.putShort(16) // headerSize
+        out.putShort(0); out.putShort(0)
+
+        fun align4() {
+            val rem = (out.position() - 16) and 3
+            if (rem != 0) repeat(4 - rem) { out.put(0) }
+        }
+
+        // Frame 0: canvas 8x4, hotspot (-2, 6)
+        out.putShort(8); out.putShort(4)
+        out.putShort((-2).toShort()); out.putShort(6)
+        out.put(0x01.toByte()); out.put(0); out.putShort(0)
+
+        // Frame 0 MAIN at (4, 0)..(8, 4), 1 BC1 block pure blue (0x001F)
+        out.putInt(4 + 10 + 2 + 2 + 8)
+        out.putShort(4); out.putShort(0); out.putShort(8); out.putShort(4)
+        out.put(0); out.put(0)
+        out.putShort(1); out.put(0); out.put(1)
+        out.putShort(0x001F.toShort()); out.putShort(0x0000.toShort()); out.putInt(0)
+        align4()
+
+        // Frame 1: canvas 8x4, hotspot (-2, 6), MAIN shifted left to (0, 0)..(8, 4) with flag0=0x80
+        out.putShort(8); out.putShort(4)
+        out.putShort((-2).toShort()); out.putShort(6)
+        out.put(0x01.toByte()); out.put(0); out.putShort(1)
+
+        out.putInt(4 + 10 + 2 + 2)
+        out.putShort(0); out.putShort(0); out.putShort(8); out.putShort(4)
+        out.put(0x80.toByte()); out.put(0)
+        out.putShort(1); out.put(2); out.put(0) // skip 2 blocks: block 0 -> prev(-1)=empty, block 1 -> prev(0)=blue
+        align4()
+
+        assertEquals(-1, SldDecoder.floorDiv4(-4))
+        assertEquals(-1, SldDecoder.floorDiv4(-1))
+        assertEquals(0, SldDecoder.floorDiv4(3))
+
+        val batch = SldDecoder.decodeFrames(out.array(), setOf(0, 1), playerColorArgb = null, includeShadow = false)
+        assertNotNull(batch)
+        val f0 = batch!!.frames[0]!!
+        // canvasHotX = -2, offX1 = 4 -> hotspotX = -6 (must stay negative, not unsigned 65530!)
+        assertEquals(-6, f0.hotspotX)
+        assertEquals(6, f0.hotspotY)
+
+        val f1 = batch.frames[1]!!
+        assertEquals(8, f1.width)
+        assertEquals("Left block (x=0) should be transparent", 0, (f1.argbPixels[0] ushr 24) and 0xFF)
+        val rightBlue = f1.argbPixels[4] and 0xFF
+        assertTrue("Right block (x=4) should inherit blue block via floorDiv4(-4)=-1 (b=$rightBlue)", rightBlue > 200)
+
+        // Verify horizontal mirroring flips pixel positions and hotspotX
+        val mirrored = f1.mirrorHorizontal()
+        assertEquals(f1.width - f1.hotspotX, mirrored.hotspotX)
+        assertTrue("Mirrored left pixel (x=0) should now be blue", (mirrored.argbPixels[0] and 0xFF) > 200)
+        assertEquals("Mirrored right pixel (x=7) should now be transparent", 0, (mirrored.argbPixels[7] ushr 24) and 0xFF)
+    }
+
+    @Test
+    fun genieDatLoaderExtractsDe2GraphicsTableSequentialAndFallbackScanner() {
+        fun writeDe2String(buf: ByteBuffer, value: String) {
+            val bytes = value.toByteArray(Charsets.US_ASCII)
+            buf.putShort(0x0A60.toShort())
+            buf.putShort(bytes.size.toShort())
+            buf.put(bytes)
+        }
+
+        fun writeDe2Graphic(
+            buf: ByteBuffer,
+            name: String,
+            filename: String,
+            frameCount: Int,
+            angleCount: Int,
+            frameRate: Float,
+            mirroringMode: Int
+        ) {
+            writeDe2String(buf, name)
+            writeDe2String(buf, filename)
+            writeDe2String(buf, "") // particle_effect_name
+            val fixedStart = buf.position()
+            buf.put(ByteArray(48))
+            buf.putShort(fixedStart + 18, 0) // delta_count
+            buf.put(fixedStart + 26, 0) // attack_sound_used
+            buf.putShort(fixedStart + 27, frameCount.toShort())
+            buf.putShort(fixedStart + 29, angleCount.toShort())
+            buf.putFloat(fixedStart + 35, frameRate)
+            buf.put(fixedStart + 46, mirroringMode.toByte())
+            buf.position(fixedStart + 48)
+        }
+
+        // Build minimal valid sequential AoE2:DE DAT binary:
+        // VER 7.4 | 0 terrain_restrictions | 10 terrains | 0 player_colors | 0 sounds | 2 graphics
+        val buf = ByteBuffer.allocate(1024).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put("VER 7.4\u0000".toByteArray(Charsets.US_ASCII))
+        buf.putShort(0) // terrainRestrictionCount
+        buf.putShort(10) // terrainCount
+        buf.putShort(0) // playerColorCount
+        buf.putShort(0) // soundCount
+        buf.putShort(2) // graphicCount
+        buf.putInt(1) // ptr[0] non-null
+        buf.putInt(1) // ptr[1] non-null
+        writeDe2Graphic(buf, "SCOUT_WALK", "u_cav_scout_walkA_x1", frameCount = 30, angleCount = 32, frameRate = 0.03f, mirroringMode = 0)
+        writeDe2Graphic(buf, "MILITIA_WALK", "u_inf_militia_walkA", frameCount = 15, angleCount = 16, frameRate = 0.05f, mirroringMode = 0)
+        buf.put("Britons\u0000Franks\u0000".toByteArray(Charsets.US_ASCII))
+
+        val inflated = buf.array().copyOf(buf.position())
+
+        // 1. Direct sequential parser verification
+        val seq = GenieDatLoader.parseGraphicsSequential(inflated)
+        assertEquals(32, seq["u_cav_scout_walka_x1"]?.angleCount)
+        assertEquals(30, seq["u_cav_scout_walka_x1"]?.frameCount)
+        assertEquals(16, seq["u_inf_militia_walka"]?.angleCount)
+
+        // 2. Patch-resilient 0x0A60 scanner verification + compressed DAT lookup
+        val scanned = GenieDatLoader.scanGraphicsByDe2Signature(inflated)
+        assertEquals(32, scanned["u_cav_scout_walka_x1"]?.angleCount)
+        assertEquals(30, scanned["u_cav_scout_walka_x1"]?.frameCount)
+        assertEquals(16, scanned["u_inf_militia_walka"]?.angleCount)
+
+        val summary = GenieDatLoader.parseCompressedDat(rawDeflate(inflated))
+        assertNotNull(summary)
+        val scoutMeta = summary!!.findGraphicMeta("resources/_common/drs/graphics/u_cav_scout_walkA_x1.sld")
+        assertNotNull("Expected findGraphicMeta to match full relative SLD path", scoutMeta)
+        assertEquals(32, scoutMeta!!.angleCount)
+        assertEquals(30, scoutMeta.frameCount)
+
+        // Also matches when DAT omits _x1 suffix
+        val militiaMeta = summary.findGraphicMeta("resources/_common/drs/graphics/u_inf_militia_walkA_x1.sld")
+        assertNotNull("Expected findGraphicMeta to match DAT entry without _x1 suffix", militiaMeta)
+        assertEquals(16, militiaMeta!!.angleCount)
+        assertEquals(15, militiaMeta.frameCount)
     }
 
     @Test

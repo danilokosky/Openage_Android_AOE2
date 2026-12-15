@@ -219,7 +219,7 @@ class IsometricRenderer(
                 action = UnitAnimAction.DEATH,
                 facingX = c.facingX,
                 facingY = c.facingY,
-                frameCursor = c.age * 7.5f,
+                elapsedSeconds = c.age,
                 isConstructed = true,
                 biome = sim.biome,
                 arch = arch,
@@ -255,7 +255,7 @@ class IsometricRenderer(
                 fillPaint
             )
 
-            val hawk = assetBridge.getHawkFrame(bird.vx, bird.vy, bird.phase)
+            val hawk = assetBridge.getHawkFrame(bird.vx, bird.vy, sim.elapsedTime.toFloat() + bird.phase * 0.1f)
             if (hawk != null) {
                 val scale = 0.56f
                 val drawW = hawk.bitmap.width * scale
@@ -582,15 +582,15 @@ class IsometricRenderer(
         }
 
         val t = sim.elapsedTime.toFloat()
-        val frameCursor = when {
-            entity.kind == EntityKind.MILL && entity.isConstructed -> t * 6.5f + entity.id
-            entity.kind == EntityKind.FISH -> t * 5.0f + entity.id
+        val animSeconds = when {
+            entity.kind == EntityKind.MILL && entity.isConstructed -> t + entity.id * 0.27f
+            entity.kind == EntityKind.FISH -> t + entity.id * 0.31f
             entity.kind == EntityKind.SHEEP || entity.kind == EntityKind.DEER || entity.kind == EntityKind.BOAR ->
-                t * 3.8f + entity.id * 1.7f
-            action == UnitAnimAction.WALK -> entity.animPhase * 1.25f + entity.id * 1.3f
+                t * 0.65f + entity.id * 0.43f
+            action == UnitAnimAction.WALK -> (entity.animPhase / 9f) + entity.id * 0.17f
             action == UnitAnimAction.ATTACK || action == UnitAnimAction.GATHER || action == UnitAnimAction.BUILD ->
-                t * 9.5f + entity.id * 0.9f
-            else -> t * 4.2f + entity.id * 1.9f
+                t + entity.id * 0.23f
+            else -> t * 0.75f + entity.id * 0.37f
         }
 
         val arch = if (entity.faction == Faction.ENEMY) sim.biome.enemyArch else sim.biome.primaryArch
@@ -603,7 +603,7 @@ class IsometricRenderer(
             action = action,
             facingX = entity.facingX,
             facingY = entity.facingY,
-            frameCursor = frameCursor,
+            elapsedSeconds = animSeconds,
             isConstructed = entity.isConstructed,
             biome = sim.biome,
             arch = arch,
@@ -622,19 +622,19 @@ class IsometricRenderer(
             val bmp = steamSprite.bitmap
             val scale = when (entity.kind.category) {
                 EntityCategory.BUILDING -> when (entity.kind) {
-                    EntityKind.STONE_WALL -> 0.52f
-                    EntityKind.WONDER -> 0.50f
-                    else -> 0.56f
-                }
-                EntityCategory.RESOURCE -> when (entity.kind) {
-                    EntityKind.SHEEP, EntityKind.DEER, EntityKind.BOAR -> 0.62f
-                    EntityKind.FISH -> 0.55f
+                    EntityKind.STONE_WALL -> 0.54f
+                    EntityKind.WONDER -> 0.52f
                     else -> 0.58f
                 }
+                EntityCategory.RESOURCE -> when (entity.kind) {
+                    EntityKind.SHEEP, EntityKind.DEER, EntityKind.BOAR -> 0.68f
+                    EntityKind.FISH -> 0.58f
+                    else -> 0.60f
+                }
                 EntityCategory.UNIT -> when (entity.kind) {
-                    EntityKind.HERO -> 0.72f
-                    EntityKind.TREBUCHET, EntityKind.MANGONEL, EntityKind.BATTERING_RAM -> 0.60f
-                    else -> 0.64f
+                    EntityKind.HERO, EntityKind.CAVALRY -> 0.76f
+                    EntityKind.TREBUCHET, EntityKind.MANGONEL, EntityKind.BATTERING_RAM -> 0.66f
+                    else -> 0.72f
                 }
             }
             val drawW = bmp.width * scale
@@ -778,7 +778,7 @@ class IsometricRenderer(
             val dx = p.targetX - p.startX
             val dy = p.targetY - p.startY
 
-            val sprite = assetBridge.getProjectileSprite(p.kind, dx, dy, t * 12f + p.id)
+            val sprite = assetBridge.getProjectileSprite(p.kind, dx, dy, t + p.id * 0.13f)
             if (sprite != null) {
                 val scale = if (p.kind == ProjectileKind.BOULDER || p.kind == ProjectileKind.TREBUCHET_ROCK) 0.72f else 0.58f
                 val drawW = sprite.bitmap.width * scale

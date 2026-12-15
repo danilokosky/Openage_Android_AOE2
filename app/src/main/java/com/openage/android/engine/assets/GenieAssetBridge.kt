@@ -38,12 +38,13 @@ class SldAnimationSet(
     val angleCount: Int,
     val framesByAngle: List<List<RenderedSprite>>,
     val isLoopingAnimation: Boolean,
+    val framesPerSecond: Float,
     val approxSizeKb: Int
 ) {
     fun pickFrame(
         facingX: Float,
         facingY: Float,
-        frameCursor: Float,
+        elapsedSeconds: Float,
         variantSeed: Int,
         clampToLast: Boolean = false
     ): RenderedSprite? {
@@ -55,6 +56,7 @@ class SldAnimationSet(
         }
         val frames = framesByAngle[angleIdx.coerceIn(0, framesByAngle.lastIndex)]
         if (frames.isEmpty()) return null
+        val frameCursor = elapsedSeconds * framesPerSecond
         val frameIdx = when {
             clampToLast -> frameCursor.toInt().coerceIn(0, frames.lastIndex)
             isLoopingAnimation -> {
@@ -67,21 +69,48 @@ class SldAnimationSet(
     }
 }
 
+data class AngleFramePlan(
+    val frameIndices: List<Int>,
+    val mirrorHorizontal: Boolean = false
+)
+
+data class SamplePlan(
+    val angleCount: Int,
+    val angles: List<AngleFramePlan>,
+    val isLooping: Boolean,
+    val framesPerSecond: Float
+) {
+    fun allUniqueIndices(): Set<Int> {
+        val set = LinkedHashSet<Int>()
+        for (angle in angles) {
+            set.addAll(angle.frameIndices)
+        }
+        return set
+    }
+}
+
 /**
- * Pure math helpers for AoE2:DE isometric sprite direction mapping (`start_angle = 270°` = South,
- * clockwise around the compass, `mirror_mode = 0`).
+ * Pure math helpers for AoE2:DE isometric sprite direction mapping and DAT-guided frame sampling.
+ *
+ * Verified against openage's DE2 exporter (`openage/convert/processor/conversion/de2/media_subprocessor.py`
+ * and `libopenage/gamestate/component/internal/position.h`):
+ * - `0°` = South (facing camera, +sy down on screen), clockwise: `90°` = West (-sx), `180°` = North (-sy), `270°` = East (+sx).
+ * - AoE2:DE SLD files start at `start_angle = 270°` (East, +sx right on screen) and step clockwise:
+ *   `angle 0` = East, `angle N/4` = South, `angle N/2` = West, `angle 3N/4` = North.
+ * - In screen coordinates (+x right, +y down), `atan2(sy, sx)` normalized to `[0, 2*PI)` starts at
+ *   0 = East and increases clockwise (South = PI/2, West = PI, North = 3*PI/2), matching DE2 SLD directly.
  */
 object SpriteDirectionMath {
+
     fun worldFacingToAngleIndex(facingX: Float, facingY: Float, angleCount: Int): Int {
         if (angleCount <= 1) return 0
         val fx = if (facingX == 0f && facingY == 0f) 1f else facingX
         val fy = if (facingX == 0f && facingY == 0f) 1f else facingY
         val sx = (fx - fy).toDouble()
         val sy = (fx + fy).toDouble() * 0.5
-        var rad = atan2(sy, sx) - (PI * 0.5)
+        var rad = atan2(sy, sx)
         val twoPi = 2.0 * PI
-        while (rad < 0.0) rad += twoPi
-        while (rad >= twoPi) rad -= twoPi
+        if (rad < 0.0) rad += twoPi
         val idx = ((rad / twoPi) * angleCount + 0.5).toInt() % angleCount
         return if (idx < 0) idx + angleCount else idx
     }
@@ -90,47 +119,177 @@ object SpriteDirectionMath {
         totalFrameCount: Int,
         isDirectionalUnit: Boolean,
         isAnimatedProp: Boolean,
+        graphicMeta: GenieGraphicMeta? = null,
+        spriteNameHint: String = "",
         maxAngles: Int = 8,
-        maxFramesPerAngle: Int = 6
+        maxFramesPerAngle: Int = 8
     ): SamplePlan {
         if (totalFrameCount <= 1) {
-            return SamplePlan(angleCount = 1, angleFrameIndices = listOf(listOf(0)), isLooping = false)
+            return SamplePlan(
+                angleCount = 1,
+                angles = listOf(AngleFramePlan(listOf(0))),
+                isLooping = false,
+                framesPerSecond = 6f
+            )
         }
 
         if (isDirectionalUnit) {
-            val rawAngles = when {
-                totalFrameCount >= 48 && totalFrameCount % 16 == 0 -> 16
-                totalFrameCount >= 24 && totalFrameCount % 8 == 0 -> 8
-                totalFrameCount == 16 -> 16
-                totalFrameCount == 8 -> 8
-                else -> 1
-            }
-            val rawFramesPerAngle = (totalFrameCount / rawAngles).coerceAtLeast(1)
-            val angleStep = if (rawAngles > maxAngles) rawAngles / maxAngles else 1
-            val outAngles = ArrayList<List<Int>>()
+            val layout = resolveDirectionalLayout(totalFrameCount, graphicMeta, spriteNameHint)
+            val fullAngles = layout.fullAngleCount.coerceAtLeast(1)
+            val storedAngles = layout.storedAngleCount.coerceAtLeast(1)
+            val framesPerAngle = layout.framesPerAngle.coerceAtLeast(1)
+            val outAngleCount = if (fullAngles > maxAngles) maxAngles else fullAngles
 
-            var a = 0
-            while (a < rawAngles) {
-                val base = a * rawFramesPerAngle
-                val picked = sampleRange(base, rawFramesPerAngle, maxFramesPerAngle)
-                outAngles.add(picked)
-                a += angleStep
+            val outAngles = ArrayList<AngleFramePlan>(outAngleCount)
+            for (k in 0 until outAngleCount) {
+                val rawAngle = ((k * fullAngles) / outAngleCount) % fullAngles
+                val shouldMirror = layout.isMirrored && rawAngle >= storedAngles
+                val sourceAngle = if (shouldMirror) {
+                    (fullAngles - rawAngle).coerceIn(0, storedAngles - 1)
+                } else {
+                    rawAngle.coerceIn(0, storedAngles - 1)
+                }
+                val base = (sourceAngle * framesPerAngle).coerceIn(0, totalFrameCount - 1)
+                val available = (totalFrameCount - base).coerceAtLeast(1)
+                val span = minOf(framesPerAngle, available)
+                val picked = sampleRange(base, span, maxFramesPerAngle)
+                outAngles.add(AngleFramePlan(frameIndices = picked, mirrorHorizontal = shouldMirror))
             }
+
+            val sampledPerAngle = outAngles.firstOrNull()?.frameIndices?.size ?: 1
+            val fps = computePlaybackFps(framesPerAngle, sampledPerAngle, graphicMeta?.frameRate)
             return SamplePlan(
                 angleCount = outAngles.size,
-                angleFrameIndices = outAngles,
-                isLooping = rawFramesPerAngle > 1
+                angles = outAngles,
+                isLooping = sampledPerAngle > 1,
+                framesPerSecond = fps
             )
         }
 
         if (isAnimatedProp) {
             val picked = sampleRange(0, totalFrameCount, 8)
-            return SamplePlan(angleCount = 1, angleFrameIndices = listOf(picked), isLooping = picked.size > 1)
+            val fps = computePlaybackFps(totalFrameCount, picked.size, graphicMeta?.frameRate)
+            return SamplePlan(
+                angleCount = 1,
+                angles = listOf(AngleFramePlan(picked)),
+                isLooping = picked.size > 1,
+                framesPerSecond = fps
+            )
         }
 
         val variantCount = minOf(6, totalFrameCount)
         val variants = (0 until variantCount).toList()
-        return SamplePlan(angleCount = 1, angleFrameIndices = listOf(variants), isLooping = false)
+        return SamplePlan(
+            angleCount = 1,
+            angles = listOf(AngleFramePlan(variants)),
+            isLooping = false,
+            framesPerSecond = 1f
+        )
+    }
+
+    private data class DirectionalLayout(
+        val fullAngleCount: Int,
+        val storedAngleCount: Int,
+        val framesPerAngle: Int,
+        val isMirrored: Boolean
+    )
+
+    private fun resolveDirectionalLayout(
+        totalFrames: Int,
+        meta: GenieGraphicMeta?,
+        spriteNameHint: String
+    ): DirectionalLayout {
+        // 1. Authoritative AoE2:DE DAT metadata (exact angle_count & frame_count)
+        if (meta != null && meta.angleCount > 1 && meta.frameCount > 0) {
+            val mAngles = meta.angleCount
+            val mFrames = meta.frameCount
+            val unmirroredTotal = mAngles * mFrames
+            val halfAngles = (mAngles / 2) + 1
+            val mirroredTotal = halfAngles * mFrames
+
+            if (totalFrames in unmirroredTotal..(unmirroredTotal + 4)) {
+                return DirectionalLayout(mAngles, mAngles, mFrames, isMirrored = false)
+            }
+            if (totalFrames in mirroredTotal..(mirroredTotal + 4) && mirroredTotal < unmirroredTotal) {
+                return DirectionalLayout(mAngles, halfAngles, mFrames, isMirrored = true)
+            }
+            if (totalFrames >= mFrames && totalFrames % mFrames == 0) {
+                val derivedStored = totalFrames / mFrames
+                if (derivedStored == halfAngles && mAngles > 2) {
+                    return DirectionalLayout(mAngles, halfAngles, mFrames, isMirrored = true)
+                }
+                if (derivedStored in 2..64) {
+                    return DirectionalLayout(derivedStored, derivedStored, mFrames, isMirrored = false)
+                }
+            }
+            if (totalFrames >= mAngles) {
+                return DirectionalLayout(mAngles, mAngles, (totalFrames / mAngles).coerceAtLeast(1), isMirrored = false)
+            }
+        }
+
+        // 2. Smart fallback heuristic when DAT metadata isn't available for this sprite
+        val hintLower = spriteNameHint.lowercase()
+        val prefers32Angles = hintLower.contains("u_cav_") ||
+            hintLower.contains("u_sie_") ||
+            hintLower.contains("p_arrow")
+
+        // Prefer 32 angles for cavalry/siege/projectiles when divisible by 32 with realistic per-angle frame count
+        if (prefers32Angles && totalFrames >= 128 && totalFrames % 32 == 0) {
+            val fpa = totalFrames / 32
+            if (fpa in 4..60) {
+                return DirectionalLayout(32, 32, fpa, isMirrored = false)
+            }
+        }
+
+        // Standard unmirrored AoE2:DE angle counts (16 is standard for infantry/villagers/archers, 32 for cav/ships)
+        val unmirroredCandidates = if (prefers32Angles) {
+            intArrayOf(32, 16, 20, 24, 12, 8)
+        } else {
+            intArrayOf(16, 32, 20, 24, 12, 8)
+        }
+        for (angles in unmirroredCandidates) {
+            if (totalFrames >= angles && totalFrames % angles == 0) {
+                val fpa = totalFrames / angles
+                if (fpa in 1..45) {
+                    return DirectionalLayout(angles, angles, fpa, isMirrored = false)
+                }
+            }
+        }
+
+        // Check mirrored half+1 layouts (17 stored = 32 full, 9 stored = 16 full, 5 stored = 8 full)
+        val mirroredPairs = arrayOf(17 to 32, 9 to 16, 5 to 8)
+        for ((stored, full) in mirroredPairs) {
+            if (totalFrames >= stored && totalFrames % stored == 0) {
+                val fpa = totalFrames / stored
+                if (fpa in 1..45) {
+                    return DirectionalLayout(full, stored, fpa, isMirrored = true)
+                }
+            }
+        }
+
+        // Safety net: NEVER loop > 45 frames as a single direction (which causes 360-degree spinning!)
+        if (totalFrames > 45) {
+            val fallbackAngles = if (prefers32Angles && totalFrames >= 160) 32 else 16
+            return DirectionalLayout(
+                fullAngleCount = fallbackAngles,
+                storedAngleCount = fallbackAngles,
+                framesPerAngle = (totalFrames / fallbackAngles).coerceAtLeast(1),
+                isMirrored = false
+            )
+        }
+
+        return DirectionalLayout(1, 1, totalFrames, isMirrored = false)
+    }
+
+    private fun computePlaybackFps(rawFramesPerAngle: Int, sampledFrames: Int, datFrameRate: Float?): Float {
+        if (sampledFrames <= 1) return 1f
+        val loopDurationSec = if (datFrameRate != null && datFrameRate in 0.01f..0.5f) {
+            (rawFramesPerAngle * datFrameRate).coerceIn(0.45f, 2.2f)
+        } else {
+            // Standard AoE2:DE walk/attack cycle is ~0.85 seconds
+            0.85f
+        }
+        return (sampledFrames / loopDurationSec).coerceIn(4.5f, 12f)
     }
 
     private fun sampleRange(start: Int, length: Int, maxSamples: Int): List<Int> {
@@ -146,20 +305,6 @@ object SpriteDirectionMath {
     }
 }
 
-data class SamplePlan(
-    val angleCount: Int,
-    val angleFrameIndices: List<List<Int>>,
-    val isLooping: Boolean
-) {
-    fun allUniqueIndices(): Set<Int> {
-        val set = LinkedHashSet<Int>()
-        for (list in angleFrameIndices) {
-            set.addAll(list)
-        }
-        return set
-    }
-}
-
 /**
  * Runtime asset bridge connecting 100% of the installed Classic AoE2:DE pack directly to the
  * isometric renderer, Compose menus/HUD, localization store, Genie DAT database, official RMS
@@ -168,7 +313,7 @@ data class SamplePlan(
 class GenieAssetBridge(val assetsRootDir: File) {
 
     private val animCache: LruCache<String, SldAnimationSet> =
-        object : LruCache<String, SldAnimationSet>(64 * 1024) {
+        object : LruCache<String, SldAnimationSet>(72 * 1024) {
             override fun sizeOf(key: String, value: SldAnimationSet): Int =
                 value.approxSizeKb.coerceAtLeast(1)
         }
@@ -179,6 +324,7 @@ class GenieAssetBridge(val assetsRootDir: File) {
                 (value.byteCount / 1024).coerceAtLeast(1)
         }
 
+    // Only tracks keys whose SLD/DDS/PNG files truly do not exist on disk (never transient decode/OOM errors)
     private val missingKeys = HashSet<String>()
 
     val localization = LocalizationStore()
@@ -230,7 +376,7 @@ class GenieAssetBridge(val assetsRootDir: File) {
         action: UnitAnimAction = UnitAnimAction.IDLE,
         facingX: Float = 1f,
         facingY: Float = 1f,
-        frameCursor: Float = 0f,
+        elapsedSeconds: Float = 0f,
         isConstructed: Boolean = true,
         biome: MapBiome = MapBiome.HIGHLANDS,
         arch: ArchitectureSet = ArchitectureSet.WEST,
@@ -261,7 +407,7 @@ class GenieAssetBridge(val assetsRootDir: File) {
         return animSet.pickFrame(
             facingX = facingX,
             facingY = facingY,
-            frameCursor = frameCursor,
+            elapsedSeconds = elapsedSeconds,
             variantSeed = entityId,
             clampToLast = action == UnitAnimAction.DEATH
         )
@@ -275,7 +421,7 @@ class GenieAssetBridge(val assetsRootDir: File) {
         kind: ProjectileKind,
         dx: Float,
         dy: Float,
-        frameCursor: Float
+        elapsedSeconds: Float
     ): RenderedSprite? {
         val cacheKey = "proj_${kind.name}"
         val animSet = animCache.get(cacheKey) ?: run {
@@ -298,7 +444,7 @@ class GenieAssetBridge(val assetsRootDir: File) {
             )
         } ?: return null
 
-        return animSet.pickFrame(dx, dy, frameCursor, variantSeed = 0)
+        return animSet.pickFrame(dx, dy, elapsedSeconds, variantSeed = 0)
     }
 
     /**
@@ -334,25 +480,24 @@ class GenieAssetBridge(val assetsRootDir: File) {
     /**
      * Decodes soaring ambient hawks (`a_bird_hawk_flyA_x1.sld`) circling overhead.
      */
-    fun getHawkFrame(vx: Float, vy: Float, frameCursor: Float): RenderedSprite? {
+    fun getHawkFrame(vx: Float, vy: Float, elapsedSeconds: Float): RenderedSprite? {
         val cacheKey = "ambient_hawk"
         val animSet = animCache.get(cacheKey) ?: run {
             if (missingKeys.contains(cacheKey)) return null
             loadRawSldAnimSet(
                 cacheKey = cacheKey,
                 candidates = listOf(
-                    "resources/_common/drs/graphics/a_bird_hawk_flyA_x1.sld",
-                    "resources/_common/drs/graphics/a_bird_falcon_flyA_x1.sld"
+                    "resources/_common/drs/graphics/a_bird_hawk_flyA_x1.sld"
                 ),
                 playerColor = null,
                 isDirectionalUnit = true,
                 isAnimatedProp = false,
                 includeShadow = false,
-                maxFramesPerAngle = 5
+                maxFramesPerAngle = 6
             )
         } ?: return null
 
-        return animSet.pickFrame(vx, vy, frameCursor, variantSeed = 0)
+        return animSet.pickFrame(vx, vy, elapsedSeconds, variantSeed = 0)
     }
 
     private fun loadRawSldAnimSet(
@@ -364,43 +509,27 @@ class GenieAssetBridge(val assetsRootDir: File) {
         includeShadow: Boolean,
         maxFramesPerAngle: Int
     ): SldAnimationSet? {
+        var foundAnyFile = false
         for (relPath in candidates) {
             val file = resolveFile(relPath) ?: continue
-            val totalFrames = SldDecoder.peekFrameCount(file)
-            if (totalFrames <= 0) continue
-            val plan = SpriteDirectionMath.planSampledFrames(
-                totalFrameCount = totalFrames,
+            foundAnyFile = true
+            val built = decodeFileIntoAnimSet(
+                file = file,
+                relPath = relPath,
+                playerColor = playerColor,
                 isDirectionalUnit = isDirectionalUnit,
                 isAnimatedProp = isAnimatedProp,
-                maxAngles = 8,
+                includeShadow = includeShadow,
                 maxFramesPerAngle = maxFramesPerAngle
             )
-            val batch = SldDecoder.decodeFramesFile(
-                file = file,
-                targetIndices = plan.allUniqueIndices(),
-                playerColorArgb = playerColor,
-                includeShadow = includeShadow
-            ) ?: continue
-
-            var totalKb = 0
-            val renderedAngles = ArrayList<List<RenderedSprite>>(plan.angleFrameIndices.size)
-            for (angleList in plan.angleFrameIndices) {
-                val frameList = ArrayList<RenderedSprite>(angleList.size)
-                for (idx in angleList) {
-                    val decoded = batch.frames[idx] ?: continue
-                    val bmp = decoded.toAndroidBitmap()
-                    totalKb += (bmp.byteCount / 1024).coerceAtLeast(1)
-                    frameList.add(RenderedSprite(bmp, decoded.hotspotX, decoded.hotspotY, decoded.hasShadow))
-                }
-                if (frameList.isNotEmpty()) renderedAngles.add(frameList)
-            }
-            if (renderedAngles.isNotEmpty()) {
-                val set = SldAnimationSet(renderedAngles.size, renderedAngles, plan.isLooping, totalKb.coerceAtLeast(1))
-                animCache.put(cacheKey, set)
-                return set
+            if (built != null) {
+                animCache.put(cacheKey, built)
+                return built
             }
         }
-        missingKeys.add(cacheKey)
+        if (!foundAnyFile) {
+            missingKeys.add(cacheKey)
+        }
         return null
     }
 
@@ -441,61 +570,109 @@ class GenieAssetBridge(val assetsRootDir: File) {
             treeSpeciesIdx = treeSpeciesIdx
         )
 
+        val maxFrames = when (action) {
+            UnitAnimAction.IDLE -> 6
+            UnitAnimAction.WALK -> 8
+            UnitAnimAction.ATTACK, UnitAnimAction.GATHER, UnitAnimAction.BUILD -> 8
+            UnitAnimAction.DEATH -> 8
+        }
+
+        var foundAnyFile = false
         for (relPath in candidates) {
             val file = resolveFile(relPath) ?: continue
-            val totalFrames = SldDecoder.peekFrameCount(file)
-            if (totalFrames <= 0) continue
-
-            val plan = SpriteDirectionMath.planSampledFrames(
-                totalFrameCount = totalFrames,
+            foundAnyFile = true
+            val built = decodeFileIntoAnimSet(
+                file = file,
+                relPath = relPath,
+                playerColor = playerColor,
                 isDirectionalUnit = isDirectionalUnit,
                 isAnimatedProp = isAnimatedProp,
-                maxAngles = 8,
-                maxFramesPerAngle = if (action == UnitAnimAction.IDLE) 5 else 6
+                includeShadow = true,
+                maxFramesPerAngle = maxFrames
             )
-            val batch = SldDecoder.decodeFramesFile(
-                file = file,
-                targetIndices = plan.allUniqueIndices(),
-                playerColorArgb = playerColor,
-                includeShadow = true
-            ) ?: continue
-
-            var totalKb = 0
-            val renderedAngles = ArrayList<List<RenderedSprite>>(plan.angleFrameIndices.size)
-            for (angleList in plan.angleFrameIndices) {
-                val frameList = ArrayList<RenderedSprite>(angleList.size)
-                for (idx in angleList) {
-                    val decoded = batch.frames[idx] ?: continue
-                    val bmp = decoded.toAndroidBitmap()
-                    totalKb += (bmp.byteCount / 1024).coerceAtLeast(1)
-                    frameList.add(
-                        RenderedSprite(
-                            bitmap = bmp,
-                            hotspotX = decoded.hotspotX,
-                            hotspotY = decoded.hotspotY,
-                            hasShadow = decoded.hasShadow
-                        )
-                    )
-                }
-                if (frameList.isNotEmpty()) {
-                    renderedAngles.add(frameList)
-                }
-            }
-
-            if (renderedAngles.isNotEmpty()) {
-                val set = SldAnimationSet(
-                    angleCount = renderedAngles.size,
-                    framesByAngle = renderedAngles,
-                    isLoopingAnimation = plan.isLooping,
-                    approxSizeKb = totalKb.coerceAtLeast(1)
-                )
-                animCache.put(cacheKey, set)
-                return set
+            if (built != null) {
+                animCache.put(cacheKey, built)
+                return built
             }
         }
 
-        missingKeys.add(cacheKey)
+        if (!foundAnyFile) {
+            missingKeys.add(cacheKey)
+        }
         return null
+    }
+
+    private fun decodeFileIntoAnimSet(
+        file: File,
+        relPath: String,
+        playerColor: Int?,
+        isDirectionalUnit: Boolean,
+        isAnimatedProp: Boolean,
+        includeShadow: Boolean,
+        maxFramesPerAngle: Int
+    ): SldAnimationSet? {
+        val totalFrames = SldDecoder.peekFrameCount(file)
+        if (totalFrames <= 0) return null
+
+        val graphicMeta = genieDat?.findGraphicMeta(relPath)
+        val plan = SpriteDirectionMath.planSampledFrames(
+            totalFrameCount = totalFrames,
+            isDirectionalUnit = isDirectionalUnit,
+            isAnimatedProp = isAnimatedProp,
+            graphicMeta = graphicMeta,
+            spriteNameHint = file.name,
+            maxAngles = 8,
+            maxFramesPerAngle = maxFramesPerAngle
+        )
+
+        val batch = try {
+            SldDecoder.decodeFramesFile(
+                file = file,
+                targetIndices = plan.allUniqueIndices(),
+                playerColorArgb = playerColor,
+                includeShadow = includeShadow
+            )
+        } catch (_: OutOfMemoryError) {
+            animCache.trimToSize(animCache.maxSize() / 2)
+            null
+        } ?: return null
+
+        var totalKb = 0
+        val renderedAngles = ArrayList<List<RenderedSprite>>(plan.angles.size)
+        for (anglePlan in plan.angles) {
+            val frameList = ArrayList<RenderedSprite>(anglePlan.frameIndices.size)
+            for (idx in anglePlan.frameIndices) {
+                val baseDecoded = batch.frames[idx] ?: continue
+                val decoded = if (anglePlan.mirrorHorizontal) baseDecoded.mirrorHorizontal() else baseDecoded
+                val bmp = try {
+                    decoded.toAndroidBitmap()
+                } catch (_: OutOfMemoryError) {
+                    animCache.trimToSize(animCache.maxSize() / 2)
+                    continue
+                }
+                totalKb += (bmp.byteCount / 1024).coerceAtLeast(1)
+                frameList.add(
+                    RenderedSprite(
+                        bitmap = bmp,
+                        hotspotX = decoded.hotspotX,
+                        hotspotY = decoded.hotspotY,
+                        hasShadow = decoded.hasShadow
+                    )
+                )
+            }
+            if (frameList.isNotEmpty()) {
+                renderedAngles.add(frameList)
+            }
+        }
+
+        if (renderedAngles.isEmpty()) return null
+        return SldAnimationSet(
+            angleCount = renderedAngles.size,
+            framesByAngle = renderedAngles,
+            isLoopingAnimation = plan.isLooping,
+            framesPerSecond = plan.framesPerSecond,
+            approxSizeKb = totalKb.coerceAtLeast(1)
+        )
     }
 
     fun getTerrainTexture(terrain: TerrainType, biome: MapBiome = MapBiome.HIGHLANDS): Bitmap? {
@@ -504,6 +681,7 @@ class GenieAssetBridge(val assetsRootDir: File) {
         if (missingKeys.contains(key)) return null
 
         val ddsCandidates = terrainDdsCandidates(terrain, biome)
+        var foundAny = false
         for (ddsName in ddsCandidates) {
             val paths = listOf(
                 "resources/_common/terrain/textures/2x/$ddsName",
@@ -511,6 +689,7 @@ class GenieAssetBridge(val assetsRootDir: File) {
             )
             for (relPath in paths) {
                 val file = resolveFile(relPath) ?: continue
+                foundAny = true
                 val bmp = decodeImageFile(file, maxDimension = 512)
                 if (bmp != null) {
                     bitmapCache.put(key, bmp)
@@ -519,7 +698,7 @@ class GenieAssetBridge(val assetsRootDir: File) {
             }
         }
 
-        missingKeys.add(key)
+        if (!foundAny) missingKeys.add(key)
         return null
     }
 
@@ -539,7 +718,6 @@ class GenieAssetBridge(val assetsRootDir: File) {
             bitmapCache.put(key, bmp)
             return bmp
         }
-        missingKeys.add(key)
         return null
     }
 
@@ -910,8 +1088,8 @@ class GenieAssetBridge(val assetsRootDir: File) {
                 "${base}n_forage_fruit_x1.sld"
             )
             EntityKind.SHEEP -> listOf(
-                "${base}a_herd_sheep_idleA_x1.sld",
-                "${base}a_herd_sheep_walkA_x1.sld"
+                "${base}a_herd_sheep_walkA_x1.sld",
+                "${base}a_herd_sheep_idleA_x1.sld"
             )
             EntityKind.DEER -> listOf(
                 "${base}a_hunt_deer_idleA_x1.sld",
