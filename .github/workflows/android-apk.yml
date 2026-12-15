@@ -52,8 +52,16 @@ jobs:
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           if [ -f "$APK_PATH" ]; then
             SIZE=$(du -h "$APK_PATH" | cut -f1)
+            KEYSTORE="app/signing/openage-debug.keystore"
+            CERT_SHA256="unknown"
+            if [ -f "$KEYSTORE" ]; then
+              CERT_SHA256=$(keytool -list -v -keystore "$KEYSTORE" -storepass android -alias androiddebugkey 2>/dev/null | grep -m1 "SHA256:" | sed 's/.*SHA256: //')
+            fi
             echo "## openage Android Build Successful" >> "$GITHUB_STEP_SUMMARY"
+            echo "- **Application ID:** \`com.openage.android\` (fixed)" >> "$GITHUB_STEP_SUMMARY"
+            echo "- **Version Code:** \`$((10 + ${GITHUB_RUN_NUMBER:-1}))\`" >> "$GITHUB_STEP_SUMMARY"
             echo "- **APK:** \`$APK_PATH\` ($SIZE)" >> "$GITHUB_STEP_SUMMARY"
+            echo "- **Signing Cert SHA-256:** \`$CERT_SHA256\`" >> "$GITHUB_STEP_SUMMARY"
             echo "- **Min SDK:** 24 | **Target/Compile SDK:** 35" >> "$GITHUB_STEP_SUMMARY"
           fi
 

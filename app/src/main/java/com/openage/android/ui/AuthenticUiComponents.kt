@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.sp
 import com.openage.android.engine.assets.AssetInstallState
 import com.openage.android.engine.assets.ClassicPackDefaults
 import com.openage.android.engine.assets.GenieAssetBridge
+import com.openage.android.engine.assets.RmsMapSpec
 import java.util.Locale
 
 data class SkirmishLobbyConfig(
@@ -64,7 +65,8 @@ data class SkirmishLobbyConfig(
     val mapName: String = "Arábia",
     val mapSeed: Long = 1453L,
     val difficultyLabel: String = "Moderado",
-    val startingResourcesMultiplier: Int = 1
+    val startingResourcesMultiplier: Int = 1,
+    val rmsSpec: RmsMapSpec? = null
 )
 
 /**
@@ -371,7 +373,8 @@ fun SkirmishSetupOverlay(
     onLaunchSkirmish: (SkirmishLobbyConfig) -> Unit
 ) {
     val civilizations = listOf("Bretões", "Francos", "Teutões", "Sarracenos", "Mongóis", "Celtas", "Bizantinos", "Japoneses")
-    val maps = listOf(
+    val officialRms = remember(assetRevision) { assetBridge.installedRmsMaps }
+    val fallbackMaps = listOf(
         "Arábia" to 1453L,
         "Floresta Negra" to 2048L,
         "Terras Altas" to 1297L,
@@ -465,14 +468,38 @@ fun SkirmishSetupOverlay(
                         ) {
                             civIdx = (civIdx + 1) % civilizations.size
                         }
-                        Text("Mapa", color = OpenagePalette.BrassHighlight, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        val selectedRms = officialRms.getOrNull(mapIdx % officialRms.size.coerceAtLeast(1))
+                        val currentMapLabel = selectedRms?.displayName ?: fallbackMaps[mapIdx % fallbackMaps.size].first
+                        Text(
+                            text = if (officialRms.isNotEmpty()) "Mapa Oficial (.rms — ${officialRms.size} carregados)" else "Mapa",
+                            color = OpenagePalette.BrassHighlight,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                         AoE2TexturedButton(
-                            text = maps[mapIdx].first,
+                            text = currentMapLabel,
                             textureBitmap = btnBrownBmp,
                             height = 40.dp,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            mapIdx = (mapIdx + 1) % maps.size
+                            val totalMaps = if (officialRms.isNotEmpty()) officialRms.size else fallbackMaps.size
+                            mapIdx = (mapIdx + 1) % totalMaps
+                        }
+                        if (selectedRms != null) {
+                            val tags = buildList {
+                                add(selectedRms.fileName)
+                                if (selectedRms.hasWater) add("Água")
+                                if (selectedRms.hasElevatedHills) add("Colinas")
+                                if (selectedRms.hasWalls) add("Muralhas")
+                                if (selectedRms.hasBoar) add("Javalis")
+                            }.joinToString(" • ")
+                            Text(
+                                text = tags,
+                                color = OpenagePalette.MutedStone,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
 
@@ -531,13 +558,18 @@ fun SkirmishSetupOverlay(
                         height = 42.dp,
                         modifier = Modifier.width(190.dp)
                     ) {
+                        val chosenRms = officialRms.getOrNull(mapIdx % officialRms.size.coerceAtLeast(1))
+                        val chosenFallback = fallbackMaps[mapIdx % fallbackMaps.size]
+                        val chosenSeed = chosenRms?.fileName?.hashCode()?.toLong()?.and(0xFFFFL)?.plus(1000L)
+                            ?: chosenFallback.second
                         onLaunchSkirmish(
                             SkirmishLobbyConfig(
                                 civilization = civilizations[civIdx],
-                                mapName = maps[mapIdx].first,
-                                mapSeed = maps[mapIdx].second,
+                                mapName = chosenRms?.displayName ?: chosenFallback.first,
+                                mapSeed = chosenSeed,
                                 difficultyLabel = difficulties[diffIdx].first,
-                                startingResourcesMultiplier = difficulties[diffIdx].third
+                                startingResourcesMultiplier = difficulties[diffIdx].third,
+                                rmsSpec = chosenRms
                             )
                         )
                     }

@@ -1,6 +1,7 @@
 package com.openage.android.engine.assets
 
 import com.openage.android.engine.gamestate.EntityKind
+import com.openage.android.engine.gamestate.MapBiome
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -58,6 +59,23 @@ data class Aoe2CampaignArchiveHeader(
  * (William Wallace, Joana d'Arc, Saladino, Genghis Khan, Barbarossa).
  */
 object CampaignCatalog {
+
+    fun biomeForCampaign(campaignId: String): MapBiome = when (campaignId.lowercase()) {
+        "cam1" -> MapBiome.HIGHLANDS
+        "cam2" -> MapBiome.RIVER_FORTRESS
+        "cam3" -> MapBiome.DESERT_OASIS
+        "cam4" -> MapBiome.STEPPES
+        "cam5" -> MapBiome.ALPINE_VALLEY
+        else -> MapBiome.HIGHLANDS
+    }
+
+    fun biomeForMapName(mapName: String): MapBiome = when {
+        mapName.contains("Arábia", ignoreCase = true) || mapName.contains("Hattin", ignoreCase = true) -> MapBiome.DESERT_OASIS
+        mapName.contains("Terras Altas", ignoreCase = true) -> MapBiome.HIGHLANDS
+        mapName.contains("Floresta", ignoreCase = true) -> MapBiome.ALPINE_VALLEY
+        mapName.contains("Reno", ignoreCase = true) -> MapBiome.RIVER_FORTRESS
+        else -> MapBiome.HIGHLANDS
+    }
 
     val classicCampaigns: List<ClassicCampaign> = listOf(
         ClassicCampaign(

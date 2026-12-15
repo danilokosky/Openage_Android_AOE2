@@ -10,20 +10,28 @@ android {
     compileSdk = 35
 
     defaultConfig {
+        // Fixed permanent Android package ID so every build updates the same installed app in-place
         applicationId = "com.openage.android"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.6.0-android"
+        val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        versionCode = 10 + ciRunNumber
+        versionName = "0.7.$ciRunNumber"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
-        val customDebugKeystore = file("${rootDir}/debug.keystore")
-        if (customDebugKeystore.exists()) {
-            create("debugConfig") {
-                storeFile = customDebugKeystore
+        // Fixed shared debug keystore so GitHub Actions & local builds always share the exact same
+        // APK signature and Android upgrades the existing app without wiping extracted game assets.
+        val fixedDebugKeystore = listOf(
+            file("signing/openage-debug.keystore"),
+            file("${rootDir}/debug.keystore")
+        ).firstOrNull { it.exists() }
+
+        getByName("debug") {
+            if (fixedDebugKeystore != null) {
+                storeFile = fixedDebugKeystore
                 storePassword = "android"
                 keyAlias = "androiddebugkey"
                 keyPassword = "android"
@@ -33,12 +41,11 @@ android {
 
     buildTypes {
         debug {
-            signingConfigs.findByName("debugConfig")?.let {
-                signingConfig = it
-            }
+            signingConfig = signingConfigs.getByName("debug")
         }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

@@ -52,7 +52,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             assetRepository.scanInstalledAssets()
             assetBridge.reloadMetadata()
-            soundManager.attachWwiseIndex(assetBridge.wwiseIndex)
+            soundManager.attachWwiseIndex(assetBridge.wwiseIndex, cacheDir)
             renderer.invalidateTerrainCache()
         }
 
@@ -78,11 +78,13 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         enableImmersiveFullscreen()
         gameSurfaceView?.startLoop()
+        soundManager.startMusicIfAvailable()
     }
 
     override fun onPause() {
         super.onPause()
         gameSurfaceView?.stopLoop()
+        soundManager.stopMusic()
     }
 
     override fun onDestroy() {

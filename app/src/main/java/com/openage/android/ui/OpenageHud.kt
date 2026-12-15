@@ -127,7 +127,7 @@ fun OpenageRootScreen(
     fun refreshAssetsAndRenderer() {
         assetBridge.invalidate()
         assetBridge.reloadMetadata()
-        soundManager.attachWwiseIndex(assetBridge.wwiseIndex)
+        soundManager.attachWwiseIndex(assetBridge.wwiseIndex, context.cacheDir)
         renderer.invalidateTerrainCache()
         assetRevision++
         hudTick++
@@ -190,14 +190,14 @@ fun OpenageRootScreen(
                 primaryActionLabel = "Iniciar Batalha",
                 onFinished = {
                     activeCutscene = null
-                    simulation.startCampaignMission(mission)
+                    simulation.startCampaignMission(mission, assetBridge.assetsRootDir)
                     renderer.invalidateTerrainCache()
                     hudTick++
                 }
             )
         } else {
             menuContext = MenuContext.MAIN
-            simulation.startCampaignMission(mission)
+            simulation.startCampaignMission(mission, assetBridge.assetsRootDir)
             renderer.invalidateTerrainCache()
             hudTick++
         }
@@ -284,7 +284,13 @@ fun OpenageRootScreen(
                             onBack = { menuContext = MenuContext.MAIN },
                             onLaunchSkirmish = { config ->
                                 menuContext = MenuContext.MAIN
-                                simulation.reset(seed = config.mapSeed, startMode = GameMode.SKIRMISH)
+                                val mapBiome = config.rmsSpec?.biome ?: CampaignCatalog.biomeForMapName(config.mapName)
+                                simulation.reset(
+                                    seed = config.mapSeed,
+                                    startMode = GameMode.SKIRMISH,
+                                    mapBiome = mapBiome,
+                                    rmsSpec = config.rmsSpec
+                                )
                                 simulation.playerResources.wood *= config.startingResourcesMultiplier
                                 simulation.playerResources.food *= config.startingResourcesMultiplier
                                 simulation.playerResources.gold *= config.startingResourcesMultiplier
@@ -394,10 +400,11 @@ fun OpenageRootScreen(
                     assetRevision = assetRevision,
                     onPlayAgain = {
                         if (mission != null) {
-                            simulation.startCampaignMission(mission)
+                            simulation.startCampaignMission(mission, assetBridge.assetsRootDir)
                         } else {
                             simulation.reset(startMode = GameMode.SKIRMISH)
                         }
+                        renderer.invalidateTerrainCache()
                         hudTick++
                     },
                     onBackToTitle = {
@@ -420,6 +427,8 @@ fun OpenageRootScreen(
         if (showAssetDialog) {
             InstalledPackInfoDialog(
                 assetState = assetState as AssetInstallState.Ready,
+                assetBridge = assetBridge,
+                activeMapSource = simulation.activeMapSourceLabel,
                 onReinstall = {
                     showAssetDialog = false
                     AssetDownloadService.startDownload(
@@ -561,8 +570,10 @@ private fun AuthenticMainMenuOverlay(
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold
                 )
+                val datVer = assetBridge.genieDat?.versionString ?: "DAT"
+                val rmsCount = assetBridge.installedRmsMaps.size
                 Text(
-                    text = "${assetState.spriteCount} Sprites SLD • ${assetState.terrainCount} Terrenos DDS • ${assetState.audioCount} Áudio Wwise",
+                    text = "${assetState.spriteCount} SLD • ${assetState.terrainCount} DDS • $rmsCount RMS • $datVer • ${assetState.audioCount} Wwise",
                     color = OpenagePalette.ParchmentText.copy(alpha = 0.85f),
                     fontSize = 10.sp
                 )
@@ -873,11 +884,16 @@ private fun TopResourceBar(
     val res = remember(tick) { simulation.playerResources.snapshot() }
     val popUsed = remember(tick) { simulation.populationUsed(Faction.PLAYER) }
     val popCap = remember(tick) { simulation.populationCap(Faction.PLAYER) }
+    val currentAge = remember(tick) { simulation.playerAge }
+    val currentArch = remember(tick) { simulation.biome.primaryArch }
     val mins = (simulation.elapsedTime.toInt() / 60).toString().padStart(2, '0')
     val secs = (simulation.elapsedTime.toInt() % 60).toString().padStart(2, '0')
 
-    val topbarBg = remember(assetRevision) { assetBridge.getUiBitmap("widgetui/textures/ingame/panels/WEST/topbar.png", 1280) }
-    val ageShield = remember(assetRevision) { assetBridge.getUiBitmap("widgetui/textures/ingame/panels/WEST/shield_feudal_age_west_normal.png", 96) }
+    val topbarBg = remember(assetRevision, currentArch) { assetBridge.getHudPanelBitmap(currentArch, "topbar.png", 1280) }
+    val ageIcon = remember(assetRevision, currentAge) {
+        assetBridge.getAgeIcon(currentAge)
+            ?: assetBridge.getUiBitmap("widgetui/textures/ingame/panels/WEST/shield_feudal_age_west_normal.png", 96)
+    }
     val woodIcon = remember(assetRevision) { assetBridge.getUiBitmap("widgetui/textures/ingame/icons/resource_wood.png", 48) }
     val foodIcon = remember(assetRevision) { assetBridge.getUiBitmap("widgetui/textures/ingame/icons/resource_food.png", 48) }
     val goldIcon = remember(assetRevision) { assetBridge.getUiBitmap("widgetui/textures/ingame/icons/resource_gold.png", 48) }
@@ -913,14 +929,30 @@ private fun TopResourceBar(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xB8110D09))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(9.dp)
             ) {
-                if (ageShield != null) {
-                    Image(
-                        bitmap = ageShield.asImageBitmap(),
-                        contentDescription = "Age Shield",
-                        modifier = Modifier.size(28.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (ageIcon != null) {
+                        Image(
+                            bitmap = ageIcon.asImageBitmap(),
+                            contentDescription = "Age Emblem",
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Text(
+                        text = simulation.ageNamePtBr(currentAge),
+                        color = OpenagePalette.BrassHighlight,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1
                     )
                 }
                 ResourceChip("M", res.wood, Color(0xFFB3814C), woodIcon)
@@ -938,7 +970,7 @@ private fun TopResourceBar(
                         fontWeight = FontWeight.Bold
                     )
                 }
-                Text(text = "$mins:$secs", color = OpenagePalette.MutedStone, fontSize = 12.sp)
+                Text(text = "$mins:$secs", color = OpenagePalette.BrassHighlight, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
 
             Row(
@@ -1035,14 +1067,16 @@ private fun BottomCommandDock(
 ) {
     val selected = remember(tick) { simulation.selectedEntities() }
     val primary: Entity? = selected.firstOrNull()
+    val currentArch = remember(tick) { simulation.biome.primaryArch }
+    val currentAge = remember(tick) { simulation.playerAge }
     val primaryIcon = remember(primary?.kind, assetRevision) {
         primary?.let { assetBridge.getHudIconForEntity(it.kind) }
     }
-    val bottomBg = remember(assetRevision) {
-        assetBridge.getUiBitmap("widgetui/textures/ingame/panels/WEST/bottombar.png", 1280)
+    val bottomBg = remember(assetRevision, currentArch) {
+        assetBridge.getHudPanelBitmap(currentArch, "bottombar.png", 1280)
     }
-    val selectionPanelBg = remember(assetRevision) {
-        assetBridge.getUiBitmap("widgetui/textures/ingame/panels/WEST/single-selection-panel.png", 512)
+    val selectionPanelBg = remember(assetRevision, currentArch) {
+        assetBridge.getHudPanelBitmap(currentArch, "single-selection-panel.png", 512)
     }
 
     Box(
@@ -1110,36 +1144,40 @@ private fun BottomCommandDock(
                                 .border(1.dp, OpenagePalette.BrassBorder, RoundedCornerShape(4.dp))
                         )
                     }
+                    val hasParchmentBg = selectionPanelBg != null
+                    val panelTitleColor = if (hasParchmentBg) Color(0xFF28180A) else OpenagePalette.BrassHighlight
+                    val panelBodyColor = if (hasParchmentBg) Color(0xFF3E2915) else OpenagePalette.ParchmentText
+                    val panelMutedColor = if (hasParchmentBg) Color(0xFF5A4024) else OpenagePalette.MutedStone
                     Column(
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                         verticalArrangement = Arrangement.SpaceBetween
                     ) {
                         if (simulation.mode == GameMode.EDITOR) {
-                            Text("EDITOR DE CENÁRIOS", color = OpenagePalette.BrassHighlight, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            Text("Pincel: ${simulation.editorBrush.name.replace('_', ' ')}", color = OpenagePalette.ParchmentText, fontSize = 11.sp)
-                            Text("Toque no mapa para esculpir", color = OpenagePalette.MutedStone, fontSize = 10.sp)
+                            Text("EDITOR DE CENÁRIOS", color = panelTitleColor, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                            Text("Pincel: ${simulation.editorBrush.name.replace('_', ' ')}", color = panelBodyColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Toque no mapa para esculpir", color = panelMutedColor, fontSize = 10.sp)
                         } else if (primary == null) {
-                            Text("Nenhuma Seleção", color = OpenagePalette.BrassHighlight, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            Text("Toque numa unidade ou prédio.", color = OpenagePalette.MutedStone, fontSize = 10.sp)
+                            Text("Nenhuma Seleção", color = panelTitleColor, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                            Text("Toque numa unidade ou prédio.", color = panelMutedColor, fontSize = 10.sp, fontWeight = FontWeight.Medium)
                         } else {
                             val baseName = primary.customName ?: primary.kind.displayName
                             val title = if (selected.size > 1) "$baseName (x${selected.size})" else baseName
-                            Text(title, color = OpenagePalette.BrassHighlight, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            Text(title, color = panelTitleColor, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
                             val detail = when {
                                 primary.kind.resourceKind != null -> "${primary.kind.resourceKind.label}: ${primary.resourceLeft}"
                                 !primary.isConstructed -> "Construindo ${(primary.constructionProgress * 100).toInt()}%"
                                 primary.trainQueue.isNotEmpty() -> "Treinando ${primary.trainQueue.first().kind.displayName} (${primary.trainQueue.size})"
                                 else -> "HP ${primary.hp.toInt()}/${primary.maxHp.toInt()} • ATQ ${primary.kind.attack.toInt()}"
                             }
-                            Text(detail, color = OpenagePalette.ParchmentText, fontSize = 10.sp, maxLines = 1)
+                            Text(detail, color = panelBodyColor, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                             LinearProgressIndicator(
                                 progress = { (primary.hp / primary.maxHp).coerceIn(0f, 1f) },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(5.dp)
                                     .clip(RoundedCornerShape(2.dp)),
-                                color = OpenagePalette.EmeraldReady,
-                                trackColor = OpenagePalette.DeepSlate
+                                color = Color(0xFF2E8B3D),
+                                trackColor = Color(0xFF3A2A1A)
                             )
                         }
                     }
@@ -1191,10 +1229,151 @@ private fun BottomCommandDock(
                                 simulation.trainUnit(primary.id, EntityKind.VILLAGER)
                                 onActionApplied()
                             }
+                            val nextAgeCost = simulation.nextAgeCost(currentAge)
+                            if (nextAgeCost != null) {
+                                val nextAgeNum = currentAge + 1
+                                val costLabel = buildString {
+                                    if (nextAgeCost.food > 0) append("${nextAgeCost.food}C ")
+                                    if (nextAgeCost.gold > 0) append("${nextAgeCost.gold}O")
+                                }.trim()
+                                val canAdvance = simulation.playerResources.canAffordCost(nextAgeCost)
+                                CommandButton(
+                                    label = "Era $nextAgeNum",
+                                    costText = costLabel,
+                                    highlighted = canAdvance,
+                                    iconBitmap = assetBridge.getAgeIcon(nextAgeNum)
+                                ) {
+                                    simulation.advanceAge(Faction.PLAYER)
+                                    onActionApplied()
+                                }
+                            }
                         }
-                        EntityKind.BARRACKS, EntityKind.CASTLE -> {
+                        EntityKind.BARRACKS -> {
                             CommandButton(
-                                label = "Espadachim",
+                                label = "Infantaria",
+                                costText = "60C 20O",
+                                highlighted = false,
+                                iconBitmap = assetBridge.getHudIconForEntity(EntityKind.SWORDSMAN)
+                            ) {
+                                simulation.trainUnit(primary.id, EntityKind.SWORDSMAN)
+                                onActionApplied()
+                            }
+                            if (currentAge >= EntityKind.PIKEMAN.minAge) {
+                                CommandButton(
+                                    label = "Piqueiro",
+                                    costText = "25M 35C",
+                                    highlighted = false,
+                                    iconBitmap = assetBridge.getHudIconForEntity(EntityKind.PIKEMAN)
+                                ) {
+                                    simulation.trainUnit(primary.id, EntityKind.PIKEMAN)
+                                    onActionApplied()
+                                }
+                            }
+                        }
+                        EntityKind.ARCHERY_RANGE -> {
+                            CommandButton(
+                                label = "Arqueiro",
+                                costText = "25M 45O",
+                                highlighted = false,
+                                iconBitmap = assetBridge.getHudIconForEntity(EntityKind.ARCHER)
+                            ) {
+                                simulation.trainUnit(primary.id, EntityKind.ARCHER)
+                                onActionApplied()
+                            }
+                        }
+                        EntityKind.STABLE -> {
+                            CommandButton(
+                                label = "Cavalaria",
+                                costText = "75C 45O",
+                                highlighted = false,
+                                iconBitmap = assetBridge.getHudIconForEntity(EntityKind.CAVALRY)
+                            ) {
+                                simulation.trainUnit(primary.id, EntityKind.CAVALRY)
+                                onActionApplied()
+                            }
+                        }
+                        EntityKind.MONASTERY -> {
+                            CommandButton(
+                                label = "Monge",
+                                costText = "100O",
+                                highlighted = false,
+                                iconBitmap = assetBridge.getHudIconForEntity(EntityKind.MONK)
+                            ) {
+                                simulation.trainUnit(primary.id, EntityKind.MONK)
+                                onActionApplied()
+                            }
+                        }
+                        EntityKind.SIEGE_WORKSHOP -> {
+                            CommandButton(
+                                label = "Aríete",
+                                costText = "160M 75O",
+                                highlighted = false,
+                                iconBitmap = assetBridge.getHudIconForEntity(EntityKind.BATTERING_RAM)
+                            ) {
+                                simulation.trainUnit(primary.id, EntityKind.BATTERING_RAM)
+                                onActionApplied()
+                            }
+                            CommandButton(
+                                label = "Catapulta",
+                                costText = "160M 135O",
+                                highlighted = false,
+                                iconBitmap = assetBridge.getHudIconForEntity(EntityKind.MANGONEL)
+                            ) {
+                                simulation.trainUnit(primary.id, EntityKind.MANGONEL)
+                                onActionApplied()
+                            }
+                        }
+                        EntityKind.BLACKSMITH -> {
+                            val bsCost = simulation.blacksmithUpgradeCost()
+                            if (bsCost != null) {
+                                CommandButton(
+                                    label = "Forja Lv${simulation.playerBlacksmithLevel + 1}",
+                                    costText = "${bsCost.food}C ${bsCost.gold}O",
+                                    highlighted = simulation.playerResources.canAffordCost(bsCost),
+                                    iconBitmap = assetBridge.getHudIconForEntity(EntityKind.BLACKSMITH)
+                                ) {
+                                    simulation.researchBlacksmithUpgrade()
+                                    onActionApplied()
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color(0xAA120D09))
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "Todas as tecnologias da Forja concluídas!",
+                                        color = OpenagePalette.EmeraldReady,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                        EntityKind.CASTLE -> {
+                            if (currentAge >= EntityKind.TREBUCHET.minAge) {
+                                CommandButton(
+                                    label = "Trabuco",
+                                    costText = "200M 200O",
+                                    highlighted = false,
+                                    iconBitmap = assetBridge.getHudIconForEntity(EntityKind.TREBUCHET)
+                                ) {
+                                    simulation.trainUnit(primary.id, EntityKind.TREBUCHET)
+                                    onActionApplied()
+                                }
+                            }
+                            CommandButton(
+                                label = "Cavalaria",
+                                costText = "75C 45O",
+                                highlighted = false,
+                                iconBitmap = assetBridge.getHudIconForEntity(EntityKind.CAVALRY)
+                            ) {
+                                simulation.trainUnit(primary.id, EntityKind.CAVALRY)
+                                onActionApplied()
+                            }
+                            CommandButton(
+                                label = "Infantaria",
                                 costText = "60C 20O",
                                 highlighted = false,
                                 iconBitmap = assetBridge.getHudIconForEntity(EntityKind.SWORDSMAN)
@@ -1203,7 +1382,7 @@ private fun BottomCommandDock(
                                 onActionApplied()
                             }
                             CommandButton(
-                                label = "Besteiro",
+                                label = "Arqueiro",
                                 costText = "25M 45O",
                                 highlighted = false,
                                 iconBitmap = assetBridge.getHudIconForEntity(EntityKind.ARCHER)
@@ -1211,39 +1390,64 @@ private fun BottomCommandDock(
                                 simulation.trainUnit(primary.id, EntityKind.ARCHER)
                                 onActionApplied()
                             }
-                            CommandButton(
-                                label = "Cavalaria",
-                                costText = "80C",
-                                highlighted = false,
-                                iconBitmap = assetBridge.getHudIconForEntity(EntityKind.CAVALRY)
-                            ) {
-                                simulation.trainUnit(primary.id, EntityKind.CAVALRY)
-                                onActionApplied()
-                            }
                         }
                         EntityKind.VILLAGER -> {
                             BuildCommandButton(EntityKind.HOUSE, "Casa", "30M", simulation, assetBridge, onActionApplied)
                             BuildCommandButton(EntityKind.MILL, "Moinho", "100M", simulation, assetBridge, onActionApplied)
+                            BuildCommandButton(EntityKind.LUMBER_CAMP, "Madeireira", "100M", simulation, assetBridge, onActionApplied)
+                            BuildCommandButton(EntityKind.MINING_CAMP, "Mineração", "100M", simulation, assetBridge, onActionApplied)
                             BuildCommandButton(EntityKind.BARRACKS, "Quartel", "175M", simulation, assetBridge, onActionApplied)
-                            BuildCommandButton(EntityKind.WATCH_TOWER, "Torre", "50M 125P", simulation, assetBridge, onActionApplied)
-                            BuildCommandButton(EntityKind.CASTLE, "Castelo", "350P", simulation, assetBridge, onActionApplied)
+                            BuildCommandButton(EntityKind.STONE_WALL, "Muralha", "10P", simulation, assetBridge, onActionApplied)
+                            if (currentAge >= 2) {
+                                BuildCommandButton(EntityKind.ARCHERY_RANGE, "Arqueiros", "175M", simulation, assetBridge, onActionApplied)
+                                BuildCommandButton(EntityKind.STABLE, "Estábulo", "175M", simulation, assetBridge, onActionApplied)
+                                BuildCommandButton(EntityKind.BLACKSMITH, "Ferreiro", "150M", simulation, assetBridge, onActionApplied)
+                                BuildCommandButton(EntityKind.WATCH_TOWER, "Torre", "50M 125P", simulation, assetBridge, onActionApplied)
+                            }
+                            if (currentAge >= 3) {
+                                BuildCommandButton(EntityKind.MONASTERY, "Monastério", "175M", simulation, assetBridge, onActionApplied)
+                                BuildCommandButton(EntityKind.SIEGE_WORKSHOP, "Cerco", "200M", simulation, assetBridge, onActionApplied)
+                                BuildCommandButton(EntityKind.CASTLE, "Castelo", "350P", simulation, assetBridge, onActionApplied)
+                            }
+                            if (currentAge >= 4) {
+                                BuildCommandButton(EntityKind.WONDER, "Maravilha", "500M 500O 500P", simulation, assetBridge, onActionApplied)
+                            }
                         }
                         else -> {
-                            Text(
-                                text = "Toque no terreno para mover • Toque no inimigo para atacar",
-                                color = OpenagePalette.MutedStone,
-                                fontSize = 12.sp,
-                                modifier = Modifier.padding(horizontal = 8.dp)
-                            )
+                            val hint = if (primary.kind == EntityKind.MONK) {
+                                "Monge cura automaticamente aliados feridos próximos"
+                            } else {
+                                "Toque no terreno para mover • Toque no inimigo para atacar"
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xAA120D09))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = hint,
+                                    color = OpenagePalette.ParchmentText,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
                         }
                     }
                 } else {
-                    Text(
-                        text = "Selecione Centro da Cidade, Quartel, Castelo ou Aldeão",
-                        color = OpenagePalette.MutedStone,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 8.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color(0xAA120D09))
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "Selecione Centro da Cidade, Quartel, Castelo ou Aldeão",
+                            color = OpenagePalette.ParchmentText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
                 }
             }
 
@@ -1431,10 +1635,14 @@ private fun MatchOutcomeOverlay(
 @Composable
 private fun InstalledPackInfoDialog(
     assetState: AssetInstallState.Ready,
+    assetBridge: GenieAssetBridge,
+    activeMapSource: String,
     onReinstall: () -> Unit,
     onClearAssets: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val datSummary = assetBridge.genieDat
+    val wwiseSummary = assetBridge.wwiseIndex.summary
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1445,7 +1653,7 @@ private fun InstalledPackInfoDialog(
             color = OpenagePalette.TimberPanel,
             shape = RoundedCornerShape(10.dp),
             border = BorderStroke(1.5.dp, OpenagePalette.BrassBorder),
-            modifier = Modifier.width(500.dp)
+            modifier = Modifier.width(520.dp)
         ) {
             Column(
                 modifier = Modifier.padding(18.dp),
@@ -1457,7 +1665,7 @@ private fun InstalledPackInfoDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Pacote Oficial Instalado",
+                        text = "Pacote Oficial Instalado (100% Ativo)",
                         color = OpenagePalette.BrassHighlight,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
@@ -1474,7 +1682,10 @@ private fun InstalledPackInfoDialog(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Sprites .sld: ${assetState.spriteCount} • Terrenos .dds: ${assetState.terrainCount} • Menus/UI: ${assetState.uiTextureCount}\nCampanhas: ${assetState.campaignCount} • Áudio Wwise: ${assetState.audioCount} • Vídeos: ${assetState.videoCount}",
+                    text = "Sprites .sld: ${assetState.spriteCount} • Terrenos .dds: ${assetState.terrainCount} • Menus/UI: ${assetState.uiTextureCount}\n" +
+                        "Campanhas: ${assetState.campaignCount} • Scripts .rms: ${assetBridge.installedRmsMaps.size} • Vídeos .wmv: ${assetState.videoCount}\n" +
+                        "Genie DAT: ${datSummary?.versionString ?: "não carregado"} (${datSummary?.civCount ?: 0} civs) • Wwise: ${wwiseSummary.packCount} packs (${wwiseSummary.streamCount} streams, ${wwiseSummary.soundbankCount} banks)\n" +
+                        "Mapa ativo: $activeMapSource",
                     color = OpenagePalette.ParchmentText,
                     fontSize = 12.sp
                 )

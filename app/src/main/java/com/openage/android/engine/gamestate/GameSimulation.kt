@@ -1,7 +1,10 @@
 package com.openage.android.engine.gamestate
 
+import com.openage.android.engine.assets.CampaignCatalog
 import com.openage.android.engine.assets.CampaignMissionSpec
 import com.openage.android.engine.assets.CampaignObjectiveType
+import com.openage.android.engine.assets.RmsMapSpec
+import com.openage.android.engine.assets.ScenarioAndRmsLoader
 import com.openage.android.engine.coord.CameraState
 import com.openage.android.engine.coord.IsoConstants
 import com.openage.android.engine.coord.IsoCoords
@@ -9,12 +12,15 @@ import com.openage.android.engine.coord.Vec2
 import com.openage.android.engine.curve.ContinuousFloatCurve
 import com.openage.android.engine.pathfinding.FlowField
 import com.openage.android.engine.pathfinding.FlowFieldPathfinder
+import java.io.File
 import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
  * Pure Kotlin real-time strategy simulation engine for openage Android.
- * Decoupled from Android UI/Canvas so it can be unit-tested cleanly on JVM.
+ * Supports all 4 Classic Age of Kings ages, real `.aoe2campaign` & `.rms` maps,
+ * Blacksmith upgrades, Monk healing, Siege splash & building damage, death corpses,
+ * destroyed building rubble, and ambient hawks.
  */
 class GameSimulation(
     seed: Long = 1453L,
@@ -24,11 +30,23 @@ class GameSimulation(
         private set
     val entities: MutableList<Entity> = mutableListOf()
     val projectiles: MutableList<Projectile> = mutableListOf()
+    val corpses: MutableList<CorpseEffect> = mutableListOf()
+    val rubbles: MutableList<RubbleEffect> = mutableListOf()
+    val ambientBirds: MutableList<AmbientBird> = mutableListOf()
     val ripples: MutableList<GroundRipple> = mutableListOf()
     val floatingTexts: MutableList<FloatingText> = mutableListOf()
 
     val playerResources = ResourcePool(wood = 260, food = 260, gold = 160, stone = 150)
     val enemyResources = ResourcePool(wood = 240, food = 240, gold = 140, stone = 120)
+
+    var playerAge: Int = 1
+        private set
+    var enemyAge: Int = 1
+        private set
+    var playerBlacksmithLevel: Int = 0
+        private set
+    var activeMapSourceLabel: String = MapBiome.HIGHLANDS.displayName
+        private set
 
     val camera = CameraState()
     val pathfinder = FlowFieldPathfinder(mapSize)
@@ -48,6 +66,8 @@ class GameSimulation(
     var editorBrush: EditorBrush = EditorBrush.GRASS
     var activeMission: CampaignMissionSpec? = null
         private set
+    var biome: MapBiome = MapBiome.HIGHLANDS
+        private set
 
     // Openage-inspired economy history curve (time-indexed total player wealth)
     val economyCurve = ContinuousFloatCurve(830f)
@@ -60,19 +80,130 @@ class GameSimulation(
     private var economySampleTimer: Float = 0f
 
     init {
-        val map = MapGenerator.generate(seed, mapSize)
+        val map = MapGenerator.generate(seed, mapSize, biome)
         tiles = map.tiles
         entities.addAll(map.initialEntities)
         nextEntityId = map.nextEntityId
+        activeMapSourceLabel = map.sourceLabel
+        spawnAmbientHawks(seed)
         centerCameraOnPlayerBase()
     }
 
-    fun reset(seed: Long = System.currentTimeMillis() and 0xFFFFL, startMode: GameMode = GameMode.SKIRMISH) {
-        val map = MapGenerator.generate(seed, mapSize)
+    fun ageNamePtBr(age: Int = playerAge): String = when (age) {
+        1 -> "Idade das Trevas"
+        2 -> "Idade Feudal"
+        3 -> "Idade dos Castelos"
+        else -> "Idade Imperial"
+    }
+
+    fun nextAgeCost(currentAge: Int = playerAge): ResourcePool? = when (currentAge) {
+        1 -> ResourcePool(wood = 0, food = 350, gold = 0, stone = 0)
+        2 -> ResourcePool(wood = 0, food = 500, gold = 200, stone = 0)
+        3 -> ResourcePool(wood = 0, food = 700, gold = 500, stone = 0)
+        else -> null
+    }
+
+    fun blacksmithUpgradeCost(): ResourcePool? = when (playerBlacksmithLevel) {
+        0 -> ResourcePool(wood = 0, food = 120, gold = 60, stone = 0)
+        1 -> ResourcePool(wood = 0, food = 200, gold = 120, stone = 0)
+        2 -> ResourcePool(wood = 0, food = 320, gold = 220, stone = 0)
+        else -> null
+    }
+
+    fun advanceAge(faction: Faction = Faction.PLAYER): Boolean {
+        val currentAge = if (faction == Faction.PLAYER) playerAge else enemyAge
+        val cost = nextAgeCost(currentAge) ?: return false
+        val pool = if (faction == Faction.PLAYER) playerResources else enemyResources
+        if (!pool.canAffordCost(cost)) return false
+
+        pool.spendCost(cost)
+        val newAge = (currentAge + 1).coerceAtMost(4)
+        if (faction == Faction.PLAYER) {
+            playerAge = newAge
+        } else {
+            enemyAge = newAge
+        }
+
+        // Reinforce buildings and troops as civilization advances in era
+        for (e in entities) {
+            if (e.faction == faction && e.hp > 0f) {
+                if (e.kind.category == EntityCategory.BUILDING) {
+                    val bonus = e.kind.maxHp * 0.15f
+                    e.maxHp += bonus
+                    e.hp = (e.hp + bonus).coerceAtMost(e.maxHp)
+                } else if (e.kind.category == EntityCategory.UNIT && e.kind != EntityKind.VILLAGER) {
+                    e.maxHp += 10f
+                    e.hp = (e.hp + 10f).coerceAtMost(e.maxHp)
+                }
+            }
+        }
+
+        if (faction == Faction.PLAYER) {
+            val tc = entities.firstOrNull { it.faction == Faction.PLAYER && it.kind == EntityKind.TOWN_CENTER }
+            floatingTexts.add(
+                FloatingText(
+                    x = tc?.x ?: 9f,
+                    y = (tc?.y ?: 9f) - 1.2f,
+                    text = "Era: ${ageNamePtBr(newAge)}!",
+                    colorArgb = 0xFFFFD86B.toInt(),
+                    maxAge = 2.0f
+                )
+            )
+            onSound?.invoke(SoundEvent.AGE_UP)
+        }
+        return true
+    }
+
+    fun researchBlacksmithUpgrade(): Boolean {
+        val cost = blacksmithUpgradeCost() ?: return false
+        if (!playerResources.canAffordCost(cost)) return false
+        playerResources.spendCost(cost)
+        playerBlacksmithLevel++
+
+        for (e in entities) {
+            if (e.faction == Faction.PLAYER && e.kind.category == EntityCategory.UNIT && e.kind != EntityKind.VILLAGER) {
+                e.maxHp += 15f
+                e.hp = (e.hp + 15f).coerceAtMost(e.maxHp)
+            }
+        }
+
+        val bs = entities.firstOrNull { it.faction == Faction.PLAYER && it.kind == EntityKind.BLACKSMITH }
+        floatingTexts.add(
+            FloatingText(
+                x = bs?.x ?: 9f,
+                y = (bs?.y ?: 9f) - 1.0f,
+                text = "Forja Nível $playerBlacksmithLevel (+3 ATQ, +15 HP)",
+                colorArgb = 0xFF9DE388.toInt(),
+                maxAge = 1.8f
+            )
+        )
+        onSound?.invoke(SoundEvent.AGE_UP)
+        return true
+    }
+
+    fun reset(
+        seed: Long = System.currentTimeMillis() and 0xFFFFL,
+        startMode: GameMode = GameMode.SKIRMISH,
+        mapBiome: MapBiome = MapBiome.HIGHLANDS,
+        rmsSpec: RmsMapSpec? = null
+    ) {
+        val map = if (rmsSpec != null) {
+            MapGenerator.generateFromRms(rmsSpec, seed, mapSize)
+        } else {
+            MapGenerator.generate(seed, mapSize, mapBiome)
+        }
+        applyGeneratedMap(map, seed, startMode)
+    }
+
+    private fun applyGeneratedMap(map: GeneratedMap, seed: Long, startMode: GameMode) {
+        biome = map.biome
+        activeMapSourceLabel = map.sourceLabel
         tiles = map.tiles
         entities.clear()
         entities.addAll(map.initialEntities)
         projectiles.clear()
+        corpses.clear()
+        rubbles.clear()
         ripples.clear()
         floatingTexts.clear()
         nextEntityId = map.nextEntityId
@@ -83,6 +214,9 @@ class GameSimulation(
         economySampleTimer = 0f
         pendingBuildKind = null
         activeMission = null
+        playerAge = 1
+        enemyAge = 1
+        playerBlacksmithLevel = 0
         mode = startMode
         paused = false
         status = GameStatus.PLAYING
@@ -97,13 +231,69 @@ class GameSimulation(
         enemyResources.gold = 140
         enemyResources.stone = 120
 
+        spawnAmbientHawks(seed)
         terrainVersion++
         centerCameraOnPlayerBase()
     }
 
-    fun startCampaignMission(mission: CampaignMissionSpec) {
-        reset(seed = mission.seed, startMode = GameMode.CAMPAIGN)
+    private fun spawnAmbientHawks(seed: Long) {
+        ambientBirds.clear()
+        val rng = DeterministicRng(seed xor 0x5A3CL)
+        for (i in 0 until 4) {
+            val angle = rng.nextFloat() * 6.283185f
+            val speed = 1.6f + rng.nextFloat() * 0.9f
+            ambientBirds.add(
+                AmbientBird(
+                    x = 5f + rng.nextFloat() * (mapSize - 10f),
+                    y = 5f + rng.nextFloat() * (mapSize - 10f),
+                    vx = kotlin.math.cos(angle) * speed,
+                    vy = kotlin.math.sin(angle) * speed,
+                    phase = rng.nextFloat() * 6.28f
+                )
+            )
+        }
+    }
+
+    fun startCampaignMission(
+        mission: CampaignMissionSpec,
+        assetsRootDir: File? = null
+    ) {
+        val missionBiome = CampaignCatalog.biomeForCampaign(mission.campaignId)
+        val parsedScenario = if (assetsRootDir != null) {
+            val archivePath = CampaignCatalog.classicCampaigns
+                .firstOrNull { it.id == mission.campaignId }
+                ?.campaignArchivePath
+            if (archivePath != null) {
+                ScenarioAndRmsLoader.loadScenarioMapFromCampaign(
+                    assetsRootDir = assetsRootDir,
+                    campaignArchiveRelPath = archivePath,
+                    missionZeroBasedIndex = (mission.missionNumber - 1).coerceAtLeast(0),
+                    targetSize = mapSize
+                )
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
+        val map = if (parsedScenario != null) {
+            MapGenerator.generateFromScenario(parsedScenario, mission.seed, biomeOverride = missionBiome)
+        } else {
+            MapGenerator.generate(mission.seed, mapSize, missionBiome)
+        }
+        applyGeneratedMap(map, mission.seed, GameMode.CAMPAIGN)
         activeMission = mission
+
+        // Set authentic historical starting age for the campaign mission
+        val startAge = when {
+            mission.campaignId == "cam1" && mission.missionNumber <= 2 -> 1
+            mission.campaignId == "cam1" && mission.missionNumber <= 5 -> 2
+            mission.enemyStrength >= 3 -> 3
+            else -> 2
+        }
+        playerAge = startAge
+        enemyAge = startAge
 
         playerResources.wood = mission.startWood
         playerResources.food = mission.startFood
@@ -152,7 +342,11 @@ class GameSimulation(
         if (enemyTc != null) {
             val extraGuards = (mission.enemyStrength * 2).coerceIn(0, 6)
             for (i in 0 until extraGuards) {
-                val kind = if (i % 2 == 0) EntityKind.SWORDSMAN else EntityKind.ARCHER
+                val kind = when (i % 3) {
+                    0 -> EntityKind.SWORDSMAN
+                    1 -> EntityKind.ARCHER
+                    else -> EntityKind.PIKEMAN
+                }
                 val spot = findSpawnSpotNear(enemyTc)
                 entities.add(
                     Entity(
@@ -202,7 +396,7 @@ class GameSimulation(
     fun populationCap(faction: Faction): Int =
         entities.filter { it.faction == faction && it.kind.category == EntityCategory.BUILDING && it.isConstructed }
             .sumOf { it.kind.popProvided }
-            .coerceAtMost(60)
+            .coerceAtMost(80)
 
     fun selectedEntities(): List<Entity> = entities.filter { it.selected }
 
@@ -232,7 +426,6 @@ class GameSimulation(
             }
         }
         if (count == 0) {
-            // Fallback to player buildings if no units in box
             for (e in entities) {
                 if (e.faction == Faction.PLAYER && e.kind.category == EntityCategory.BUILDING) {
                     if (e.x in minX..maxX && e.y in minY..maxY) {
@@ -283,7 +476,6 @@ class GameSimulation(
         val buildings = selected.filter { it.kind.category == EntityCategory.BUILDING }
 
         if (units.isEmpty() && buildings.isNotEmpty()) {
-            // Set rally point for selected production buildings
             for (b in buildings) {
                 b.rallyX = wx.coerceIn(1f, mapSize - 2f)
                 b.rallyY = wy.coerceIn(1f, mapSize - 2f)
@@ -295,16 +487,38 @@ class GameSimulation(
 
         val targetEntity = findEntityNear(wx, wy, 1.3f)
 
+        // Heal friendly wounded unit with selected Monks
+        if (targetEntity != null &&
+            targetEntity.faction == Faction.PLAYER &&
+            targetEntity.kind.category == EntityCategory.UNIT &&
+            targetEntity.hp < targetEntity.maxHp
+        ) {
+            val monks = units.filter { it.kind == EntityKind.MONK && it.id != targetEntity.id }
+            if (monks.isNotEmpty()) {
+                for (m in monks) {
+                    m.orderType = UnitOrderType.HEAL
+                    m.targetEntityId = targetEntity.id
+                    m.waypoints.clear()
+                }
+                ripples.add(GroundRipple(targetEntity.x, targetEntity.y, 0xFF7BE88A.toInt()))
+                onSound?.invoke(SoundEvent.MOVE_ORDER)
+                return
+            }
+        }
+
         // Attack enemy
         if (targetEntity != null && targetEntity.faction == Faction.ENEMY) {
-            for (u in units) {
-                u.orderType = UnitOrderType.ATTACK
-                u.targetEntityId = targetEntity.id
-                u.waypoints.clear()
+            val attackers = units.filter { it.kind != EntityKind.MONK }
+            if (attackers.isNotEmpty()) {
+                for (u in attackers) {
+                    u.orderType = UnitOrderType.ATTACK
+                    u.targetEntityId = targetEntity.id
+                    u.waypoints.clear()
+                }
+                ripples.add(GroundRipple(targetEntity.x, targetEntity.y, 0xFFD94A38.toInt()))
+                onSound?.invoke(SoundEvent.ATTACK_ORDER)
+                return
             }
-            ripples.add(GroundRipple(targetEntity.x, targetEntity.y, 0xFFD94A38.toInt()))
-            onSound?.invoke(SoundEvent.ATTACK_ORDER)
-            return
         }
 
         // Gather resource (villagers)
@@ -368,6 +582,8 @@ class GameSimulation(
 
     fun trainUnit(buildingId: Int, unitKind: EntityKind): Boolean {
         val building = entities.firstOrNull { it.id == buildingId && it.isConstructed } ?: return false
+        val factionAge = if (building.faction == Faction.PLAYER) playerAge else enemyAge
+        if (unitKind.minAge > factionAge) return false
         val pool = if (building.faction == Faction.PLAYER) playerResources else enemyResources
         if (!pool.canAfford(unitKind)) return false
         if (populationUsed(building.faction) + unitKind.popCost > populationCap(building.faction)) return false
@@ -402,6 +618,9 @@ class GameSimulation(
         faction: Faction = Faction.PLAYER,
         instant: Boolean = false
     ): Entity? {
+        val factionAge = if (faction == Faction.PLAYER) playerAge else enemyAge
+        if (!instant && kind.minAge > factionAge) return null
+
         val tx = wx.toInt().coerceIn(2, mapSize - 3)
         val ty = wy.toInt().coerceIn(2, mapSize - 3)
         if (!canPlaceBuilding(kind, tx, ty)) return null
@@ -492,11 +711,16 @@ class GameSimulation(
         val dt = dtRaw.coerceIn(0f, 0.08f)
         elapsedTime += dt
 
-        // Update visual effects
+        // Update visual effects, death animations, rubble, and soaring hawks
         ripples.forEach { it.age += dt }
         ripples.removeAll { it.age >= it.maxAge }
         floatingTexts.forEach { it.age += dt }
         floatingTexts.removeAll { it.age >= it.maxAge }
+        corpses.forEach { it.age += dt }
+        corpses.removeAll { it.age >= it.maxAge }
+        rubbles.forEach { it.age += dt }
+        rubbles.removeAll { it.age >= it.maxAge }
+        updateAmbientBirds(dt)
 
         val snapshot = entities.toList()
         for (entity in snapshot) {
@@ -514,8 +738,34 @@ class GameSimulation(
         updateProjectiles(dt)
         separateOverlappingUnits(dt)
 
-        // Cleanup destroyed entities / depleted resources
-        entities.removeAll { it.hp <= 0f || (it.kind.category == EntityCategory.RESOURCE && it.resourceLeft <= 0) }
+        // Spawn authentic death animations (`*_deathA_x1.sld`) and rubble (`*_rubble_x1.sld`) before cleanup
+        val deadIter = entities.iterator()
+        while (deadIter.hasNext()) {
+            val e = deadIter.next()
+            if (e.hp <= 0f) {
+                if (e.kind.category == EntityCategory.UNIT) {
+                    val ageTier = if (e.faction == Faction.ENEMY) enemyAge else playerAge
+                    corpses.add(
+                        CorpseEffect(
+                            kind = e.kind,
+                            faction = e.faction,
+                            x = e.x,
+                            y = e.y,
+                            facingX = e.facingX,
+                            facingY = e.facingY,
+                            heroSpriteSlug = e.heroSpriteSlug,
+                            ageTier = ageTier
+                        )
+                    )
+                } else if (e.kind.category == EntityCategory.BUILDING) {
+                    val arch = if (e.faction == Faction.ENEMY) biome.enemyArch else biome.primaryArch
+                    rubbles.add(RubbleEffect(kind = e.kind, arch = arch, x = e.x, y = e.y))
+                }
+                deadIter.remove()
+            } else if (e.kind.category == EntityCategory.RESOURCE && e.resourceLeft <= 0) {
+                deadIter.remove()
+            }
+        }
 
         // Enemy AI commander (skirmish & campaign modes)
         if (mode == GameMode.SKIRMISH || mode == GameMode.CAMPAIGN) {
@@ -535,11 +785,39 @@ class GameSimulation(
         }
     }
 
+    private fun updateAmbientBirds(dt: Float) {
+        for (bird in ambientBirds) {
+            bird.phase += dt * 7.5f
+            bird.x += bird.vx * dt
+            bird.y += bird.vy * dt
+            if (bird.x < 2f) {
+                bird.x = 2f
+                bird.vx = abs(bird.vx)
+            } else if (bird.x > mapSize - 2f) {
+                bird.x = mapSize - 2f
+                bird.vx = -abs(bird.vx)
+            }
+            if (bird.y < 2f) {
+                bird.y = 2f
+                bird.vy = abs(bird.vy)
+            } else if (bird.y > mapSize - 2f) {
+                bird.y = mapSize - 2f
+                bird.vy = -abs(bird.vy)
+            }
+        }
+    }
+
     private fun updateUnit(unit: Entity, dt: Float) {
         when (unit.orderType) {
             UnitOrderType.IDLE -> {
-                // Auto-acquire nearby enemies for combat units
-                if (unit.kind != EntityKind.VILLAGER) {
+                unit.animPhase += dt * 3.5f
+                if (unit.kind == EntityKind.MONK) {
+                    val woundedAlly = findClosestWoundedAlly(unit, unit.kind.sightRadius)
+                    if (woundedAlly != null) {
+                        unit.orderType = UnitOrderType.HEAL
+                        unit.targetEntityId = woundedAlly.id
+                    }
+                } else if (unit.kind != EntityKind.VILLAGER) {
                     val nearbyEnemy = findClosestEnemy(unit, unit.kind.sightRadius)
                     if (nearbyEnemy != null) {
                         unit.orderType = UnitOrderType.ATTACK
@@ -555,12 +833,39 @@ class GameSimulation(
                 }
             }
 
+            UnitOrderType.HEAL -> {
+                val ally = entities.firstOrNull {
+                    it.id == unit.targetEntityId && it.hp > 0f && it.hp < it.maxHp
+                }
+                if (ally == null) {
+                    unit.targetEntityId = null
+                    unit.orderType = UnitOrderType.IDLE
+                    return
+                }
+                val dist = hypot(ally.x - unit.x, ally.y - unit.y)
+                if (dist > unit.kind.attackRange) {
+                    if (unit.waypoints.isEmpty()) assignPath(unit, ally.x, ally.y, ally.id)
+                    followWaypoints(unit, dt)
+                } else {
+                    unit.waypoints.clear()
+                    unit.facingX = ally.x - unit.x
+                    unit.facingY = ally.y - unit.y
+                    unit.animPhase += dt * 5f
+                    if (unit.attackTimer <= 0f) {
+                        unit.attackTimer = unit.kind.attackCooldown
+                        ally.hp = (ally.hp + 12f).coerceAtMost(ally.maxHp)
+                        if (unit.faction == Faction.PLAYER) {
+                            floatingTexts.add(FloatingText(ally.x, ally.y - 0.7f, "+12 HP", 0xFF7BE88A.toInt()))
+                        }
+                    }
+                }
+            }
+
             UnitOrderType.GATHER -> {
                 val res = entities.firstOrNull { it.id == unit.targetEntityId && it.resourceLeft > 0 }
                 if (res == null) {
-                    // Find another nearby resource of same kind
                     val nextRes = entities
-                        .filter { it.kind.category == EntityCategory.RESOURCE && it.resourceLeft > 0 }
+                        .filter { it.kind.category == EntityCategory.RESOURCE && it.resourceLeft > 0 && it.kind != EntityKind.FISH }
                         .minByOrNull { hypot(it.x - unit.x, it.y - unit.y) }
                     if (nextRes != null && hypot(nextRes.x - unit.x, nextRes.y - unit.y) < 10f) {
                         unit.targetEntityId = nextRes.id
@@ -572,7 +877,8 @@ class GameSimulation(
                 }
 
                 val dist = hypot(res.x - unit.x, res.y - unit.y)
-                if (dist > res.kind.radius + unit.kind.radius + 0.55f) {
+                val gatherReach = res.kind.radius + unit.kind.radius + if (res.kind == EntityKind.FISH) 1.4f else 0.55f
+                if (dist > gatherReach) {
                     if (unit.waypoints.isEmpty()) assignPath(unit, res.x, res.y, res.id)
                     followWaypoints(unit, dt)
                 } else {
@@ -657,9 +963,13 @@ class GameSimulation(
                         unit.orderType = UnitOrderType.IDLE
                         if (site.faction == Faction.PLAYER) {
                             floatingTexts.add(
-                                FloatingText(site.x, site.y - 1f, "${site.kind.displayName} Built", 0xFF9DE388.toInt())
+                                FloatingText(site.x, site.y - 1f, "${site.kind.displayName} Construída", 0xFF9DE388.toInt())
                             )
                             onSound?.invoke(SoundEvent.BUILD_COMPLETE)
+                            if (site.kind == EntityKind.WONDER && mode == GameMode.SKIRMISH) {
+                                status = GameStatus.VICTORY
+                                onSound?.invoke(SoundEvent.VICTORY)
+                            }
                         }
                     }
                 }
@@ -688,12 +998,55 @@ class GameSimulation(
                     if (unit.attackTimer <= 0f) {
                         unit.attackTimer = unit.kind.attackCooldown
                         unit.animPhase += 1.5f
-                        if (unit.kind == EntityKind.ARCHER) {
-                            spawnProjectile(unit, target)
-                            onSound?.invoke(SoundEvent.BOW_SHOT)
+                        val bonusAtk = if (unit.faction == Faction.PLAYER && unit.kind != EntityKind.VILLAGER) {
+                            playerBlacksmithLevel * 3f
                         } else {
-                            applyDamage(target, unit.kind.attack)
-                            onSound?.invoke(SoundEvent.SWORD_HIT)
+                            0f
+                        }
+                        when (unit.kind) {
+                            EntityKind.ARCHER -> {
+                                spawnProjectile(
+                                    source = unit,
+                                    target = target,
+                                    damage = unit.kind.attack + bonusAtk,
+                                    kind = if (playerAge >= 4 && unit.faction == Faction.PLAYER) ProjectileKind.FIRE_ARROW else ProjectileKind.ARROW
+                                )
+                                onSound?.invoke(SoundEvent.BOW_SHOT)
+                            }
+                            EntityKind.MANGONEL -> {
+                                spawnProjectile(
+                                    source = unit,
+                                    target = target,
+                                    damage = unit.kind.attack + bonusAtk,
+                                    kind = ProjectileKind.BOULDER,
+                                    duration = 0.72f,
+                                    splashRadius = 1.7f,
+                                    buildingMult = 1.6f
+                                )
+                                onSound?.invoke(SoundEvent.BOW_SHOT)
+                            }
+                            EntityKind.TREBUCHET -> {
+                                spawnProjectile(
+                                    source = unit,
+                                    target = target,
+                                    damage = unit.kind.attack + bonusAtk,
+                                    kind = ProjectileKind.TREBUCHET_ROCK,
+                                    duration = 0.95f,
+                                    splashRadius = 2.0f,
+                                    buildingMult = 2.6f
+                                )
+                                onSound?.invoke(SoundEvent.BOW_SHOT)
+                            }
+                            else -> {
+                                var dmg = unit.kind.attack + bonusAtk
+                                if (unit.kind == EntityKind.BATTERING_RAM && target.kind.category == EntityCategory.BUILDING) {
+                                    dmg *= 3.0f
+                                } else if (unit.kind == EntityKind.PIKEMAN && target.kind == EntityKind.CAVALRY) {
+                                    dmg *= 2.0f
+                                }
+                                applyDamage(target, dmg)
+                                onSound?.invoke(SoundEvent.SWORD_HIT)
+                            }
                         }
                     }
                 }
@@ -704,22 +1057,27 @@ class GameSimulation(
     private fun updateBuilding(building: Entity, dt: Float) {
         if (!building.isConstructed) return
 
-        // Production queue
         val head = building.trainQueue.firstOrNull()
         if (head != null) {
             head.remainingTime -= dt
             if (head.remainingTime <= 0f) {
                 building.trainQueue.removeFirst()
                 val spawnPos = findSpawnSpotNear(building)
+                val bonusHp = if (building.faction == Faction.PLAYER && head.kind != EntityKind.VILLAGER) {
+                    playerBlacksmithLevel * 15f
+                } else {
+                    0f
+                }
                 val unit = Entity(
                     id = nextEntityId++,
                     kind = head.kind,
                     faction = building.faction,
                     x = spawnPos.x,
-                    y = spawnPos.y
+                    y = spawnPos.y,
+                    hp = head.kind.maxHp + bonusHp,
+                    maxHp = head.kind.maxHp + bonusHp
                 )
                 entities.add(unit)
-                // Walk newly trained unit to rally point
                 if (hypot(building.rallyX - spawnPos.x, building.rallyY - spawnPos.y) > 0.75f) {
                     unit.orderType = UnitOrderType.MOVE
                     unit.targetX = building.rallyX
@@ -728,25 +1086,34 @@ class GameSimulation(
                 }
                 if (building.faction == Faction.PLAYER) {
                     floatingTexts.add(
-                        FloatingText(building.x, building.y - 1.1f, "${head.kind.displayName} Ready", 0xFFD9C07A.toInt())
+                        FloatingText(building.x, building.y - 1.1f, "${head.kind.displayName} Pronto", 0xFFD9C07A.toInt())
                     )
                     onSound?.invoke(SoundEvent.UNIT_READY)
                 }
             }
         }
 
-        // Defensive arrow fire (Town Center & Watch Tower)
+        // Defensive arrow fire (Town Center, Watch Tower & Castle)
         if (building.kind.attack > 0f && building.attackTimer <= 0f) {
             val enemy = findClosestEnemy(building, building.kind.attackRange)
             if (enemy != null) {
                 building.attackTimer = building.kind.attackCooldown
-                spawnProjectile(building, enemy)
+                val arrowKind = if (building.kind == EntityKind.CASTLE) ProjectileKind.FIRE_ARROW else ProjectileKind.ARROW
+                spawnProjectile(building, enemy, building.kind.attack, arrowKind)
                 onSound?.invoke(SoundEvent.BOW_SHOT)
             }
         }
     }
 
-    private fun spawnProjectile(source: Entity, target: Entity) {
+    private fun spawnProjectile(
+        source: Entity,
+        target: Entity,
+        damage: Float = source.kind.attack,
+        kind: ProjectileKind = ProjectileKind.ARROW,
+        duration: Float = 0.45f,
+        splashRadius: Float = 0f,
+        buildingMult: Float = 1f
+    ) {
         projectiles.add(
             Projectile(
                 id = nextProjectileId++,
@@ -758,7 +1125,11 @@ class GameSimulation(
                 targetX = target.x,
                 targetY = target.y,
                 targetEntityId = target.id,
-                damage = source.kind.attack
+                damage = damage,
+                duration = duration,
+                kind = kind,
+                splashRadius = splashRadius,
+                buildingDamageMultiplier = buildingMult
             )
         )
     }
@@ -771,9 +1142,24 @@ class GameSimulation(
             p.x = p.startX + (p.targetX - p.startX) * p.progress.coerceAtMost(1f)
             p.y = p.startY + (p.targetY - p.startY) * p.progress.coerceAtMost(1f)
             if (p.progress >= 1f) {
-                val target = entities.firstOrNull { it.id == p.targetEntityId && it.hp > 0f }
-                if (target != null) {
-                    applyDamage(target, p.damage)
+                if (p.splashRadius > 0f) {
+                    for (e in entities) {
+                        if (e.faction != Faction.NEUTRAL && e.faction != p.faction && e.hp > 0f) {
+                            val d = hypot(e.x - p.targetX, e.y - p.targetY)
+                            if (d <= p.splashRadius + e.kind.radius) {
+                                val falloff = (1f - (d / (p.splashRadius + e.kind.radius + 0.5f)) * 0.45f).coerceIn(0.45f, 1f)
+                                val mult = if (e.kind.category == EntityCategory.BUILDING) p.buildingDamageMultiplier else 1f
+                                applyDamage(e, p.damage * falloff * mult)
+                            }
+                        }
+                    }
+                    ripples.add(GroundRipple(p.targetX, p.targetY, 0xFFFF8C32.toInt(), maxAge = 0.7f))
+                } else {
+                    val target = entities.firstOrNull { it.id == p.targetEntityId && it.hp > 0f }
+                    if (target != null) {
+                        val mult = if (target.kind.category == EntityCategory.BUILDING) p.buildingDamageMultiplier else 1f
+                        applyDamage(target, p.damage * mult)
+                    }
                 }
                 iter.remove()
             }
@@ -851,7 +1237,10 @@ class GameSimulation(
                 it.faction == unit.faction &&
                     it.isConstructed &&
                     (it.kind == EntityKind.TOWN_CENTER ||
-                        (it.kind == EntityKind.MILL && unit.carryKind == ResourceKind.FOOD))
+                        (it.kind == EntityKind.MILL && unit.carryKind == ResourceKind.FOOD) ||
+                        (it.kind == EntityKind.LUMBER_CAMP && unit.carryKind == ResourceKind.WOOD) ||
+                        (it.kind == EntityKind.MINING_CAMP &&
+                            (unit.carryKind == ResourceKind.GOLD || unit.carryKind == ResourceKind.STONE)))
             }
             .minByOrNull { hypot(it.x - unit.x, it.y - unit.y) }
     }
@@ -861,6 +1250,19 @@ class GameSimulation(
             .filter { it.faction != Faction.NEUTRAL && it.faction != source.faction && it.hp > 0f }
             .filter { hypot(it.x - source.x, it.y - source.y) <= range + it.kind.radius }
             .minByOrNull { hypot(it.x - source.x, it.y - source.y) }
+    }
+
+    private fun findClosestWoundedAlly(monk: Entity, range: Float): Entity? {
+        return entities
+            .filter {
+                it.id != monk.id &&
+                    it.faction == monk.faction &&
+                    it.kind.category == EntityCategory.UNIT &&
+                    it.hp > 0f &&
+                    it.hp < it.maxHp
+            }
+            .filter { hypot(it.x - monk.x, it.y - monk.y) <= range }
+            .minByOrNull { it.hp / it.maxHp }
     }
 
     private fun findSpawnSpotNear(building: Entity): Vec2 {
@@ -887,12 +1289,16 @@ class GameSimulation(
         val enemyTc = entities.firstOrNull { it.faction == Faction.ENEMY && it.kind == EntityKind.TOWN_CENTER }
         val enemyBarracks = entities.firstOrNull { it.faction == Faction.ENEMY && it.kind == EntityKind.BARRACKS }
 
-        // Keep enemy villagers gathering
+        // Enemy advances ages naturally when resources allow
+        if (elapsedTime > 75.0 && enemyAge < 3) {
+            advanceAge(Faction.ENEMY)
+        }
+
         val idleVillagers = entities.filter {
             it.faction == Faction.ENEMY && it.kind == EntityKind.VILLAGER && it.orderType == UnitOrderType.IDLE
         }
         for (v in idleVillagers) {
-            val res = entities.filter { it.kind.category == EntityCategory.RESOURCE && it.resourceLeft > 0 }
+            val res = entities.filter { it.kind.category == EntityCategory.RESOURCE && it.resourceLeft > 0 && it.kind != EntityKind.FISH }
                 .minByOrNull { hypot(it.x - v.x, it.y - v.y) }
             if (res != null) {
                 v.orderType = UnitOrderType.GATHER
@@ -901,21 +1307,24 @@ class GameSimulation(
             }
         }
 
-        // Train villagers & soldiers
         val enemyVillagerCount = entities.count { it.faction == Faction.ENEMY && it.kind == EntityKind.VILLAGER }
         if (enemyTc != null && enemyVillagerCount < 4) {
             trainUnit(enemyTc.id, EntityKind.VILLAGER)
         }
         if (enemyBarracks != null && enemyBarracks.trainQueue.isEmpty()) {
-            val nextSoldier = if (elapsedTime.toInt() % 2 == 0) EntityKind.SWORDSMAN else EntityKind.ARCHER
+            val nextSoldier = when {
+                enemyAge >= 2 && elapsedTime.toInt() % 3 == 0 -> EntityKind.PIKEMAN
+                elapsedTime.toInt() % 2 == 0 -> EntityKind.SWORDSMAN
+                else -> EntityKind.ARCHER
+            }
             trainUnit(enemyBarracks.id, nextSoldier)
         }
 
-        // Launch raiding party when enemy has 4+ soldiers
         val enemySoldiers = entities.filter {
             it.faction == Faction.ENEMY &&
                 it.kind.category == EntityCategory.UNIT &&
                 it.kind != EntityKind.VILLAGER &&
+                it.kind != EntityKind.MONK &&
                 it.orderType == UnitOrderType.IDLE
         }
         if (enemySoldiers.size >= 3) {

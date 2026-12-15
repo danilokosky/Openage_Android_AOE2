@@ -6,8 +6,10 @@ import android.graphics.Color
 import android.graphics.Paint
 import com.openage.android.engine.coord.IsoCoords
 import com.openage.android.engine.gamestate.EntityCategory
+import com.openage.android.engine.gamestate.EntityKind
 import com.openage.android.engine.gamestate.Faction
 import com.openage.android.engine.gamestate.GameSimulation
+import com.openage.android.engine.gamestate.MapBiome
 import com.openage.android.engine.gamestate.TerrainType
 
 /**
@@ -38,9 +40,18 @@ class MinimapRenderer {
             paint.color = when {
                 e.faction == Faction.PLAYER -> Color.rgb(74, 152, 255)
                 e.faction == Faction.ENEMY -> Color.rgb(232, 74, 64)
-                else -> Color.rgb(206, 178, 92)
+                e.kind == EntityKind.TREE -> Color.rgb(34, 78, 36)
+                e.kind == EntityKind.GOLD_MINE -> Color.rgb(242, 200, 68)
+                e.kind == EntityKind.STONE_MINE -> Color.rgb(168, 174, 182)
+                e.kind == EntityKind.SHEEP || e.kind == EntityKind.DEER || e.kind == EntityKind.BOAR -> Color.rgb(220, 214, 192)
+                e.kind == EntityKind.FISH -> Color.rgb(122, 214, 232)
+                else -> Color.rgb(186, 86, 86)
             }
-            val dotR = if (e.kind.category == EntityCategory.BUILDING) 3.2f else 2.1f
+            val dotR = when {
+                e.kind.category == EntityCategory.BUILDING -> 3.2f
+                e.kind == EntityKind.TREE -> 1.6f
+                else -> 2.1f
+            }
             canvas.drawCircle(p.first, p.second, dotR, paint)
         }
 
@@ -101,14 +112,26 @@ class MinimapRenderer {
         for (y in 0 until sim.mapSize) {
             for (x in 0 until sim.mapSize) {
                 val t = sim.tiles[y * sim.mapSize + x].terrain
-                p.color = when (t) {
-                    TerrainType.WATER -> Color.rgb(34, 82, 126)
-                    TerrainType.SHALLOWS -> Color.rgb(66, 126, 138)
-                    TerrainType.SAND -> Color.rgb(168, 146, 98)
-                    TerrainType.ROAD -> Color.rgb(144, 128, 96)
-                    TerrainType.DIRT -> Color.rgb(122, 98, 68)
-                    TerrainType.MEADOW -> Color.rgb(92, 126, 62)
-                    TerrainType.GRASS -> Color.rgb(74, 112, 54)
+                p.color = if (sim.biome == MapBiome.DESERT_OASIS) {
+                    when (t) {
+                        TerrainType.WATER -> Color.rgb(34, 96, 134)
+                        TerrainType.SHALLOWS -> Color.rgb(66, 136, 146)
+                        TerrainType.SAND -> Color.rgb(200, 178, 124)
+                        TerrainType.ROAD -> Color.rgb(162, 142, 108)
+                        TerrainType.DIRT -> Color.rgb(148, 118, 78)
+                        TerrainType.MEADOW -> Color.rgb(172, 144, 96)
+                        TerrainType.GRASS -> Color.rgb(186, 158, 108)
+                    }
+                } else {
+                    when (t) {
+                        TerrainType.WATER -> Color.rgb(34, 82, 126)
+                        TerrainType.SHALLOWS -> Color.rgb(66, 126, 138)
+                        TerrainType.SAND -> Color.rgb(168, 146, 98)
+                        TerrainType.ROAD -> Color.rgb(144, 128, 96)
+                        TerrainType.DIRT -> Color.rgb(106, 112, 66)
+                        TerrainType.MEADOW -> Color.rgb(92, 126, 62)
+                        TerrainType.GRASS -> Color.rgb(74, 112, 54)
+                    }
                 }
                 val pos = worldToMinimap(x.toFloat(), y.toFloat(), size, w * 0.5f, h * 0.5f)
                 c.drawRect(pos.first - 2f, pos.second - 1.5f, pos.first + 2f, pos.second + 1.5f, p)

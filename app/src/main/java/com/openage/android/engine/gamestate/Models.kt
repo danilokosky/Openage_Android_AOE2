@@ -2,6 +2,28 @@ package com.openage.android.engine.gamestate
 
 import com.openage.android.engine.coord.Vec2
 
+enum class MapBiome(
+    val displayName: String,
+    val primaryArch: ArchitectureSet,
+    val enemyArch: ArchitectureSet
+) {
+    HIGHLANDS("Terras Altas da Escócia", ArchitectureSet.WEST, ArchitectureSet.WEST),
+    RIVER_FORTRESS("Vale do Loire", ArchitectureSet.WEST, ArchitectureSet.WEST),
+    DESERT_OASIS("Deserto da Arábia", ArchitectureSet.ORIE, ArchitectureSet.WEST),
+    STEPPES("Estepes da Mongólia", ArchitectureSet.ASIA, ArchitectureSet.EAST),
+    ALPINE_VALLEY("Sacro Império", ArchitectureSet.EAST, ArchitectureSet.WEST)
+}
+
+enum class ArchitectureSet(
+    val sldPrefix: String,
+    val hudPanelFolder: String
+) {
+    WEST("b_west", "WEST"),
+    EAST("b_east", "SLAV"),
+    ORIE("b_orie", "ORIE"),
+    ASIA("b_asia", "ASIA")
+}
+
 enum class TerrainType(
     val passable: Boolean,
     val moveCost: Float,
@@ -56,11 +78,12 @@ enum class EntityKind(
     val popCost: Int = 0,
     val genieUnitId: Int = 0,
     val resourceKind: ResourceKind? = null,
-    val initialResourceAmount: Int = 0
+    val initialResourceAmount: Int = 0,
+    val minAge: Int = 1
 ) {
     // Units
     VILLAGER(
-        displayName = "Villager",
+        displayName = "Aldeão",
         category = EntityCategory.UNIT,
         maxHp = 40f,
         attack = 4f,
@@ -76,7 +99,7 @@ enum class EntityKind(
         genieUnitId = 83
     ),
     SWORDSMAN(
-        displayName = "Man-at-Arms",
+        displayName = "Infantaria",
         category = EntityCategory.UNIT,
         maxHp = 70f,
         attack = 10f,
@@ -92,8 +115,26 @@ enum class EntityKind(
         popCost = 1,
         genieUnitId = 75
     ),
+    PIKEMAN(
+        displayName = "Piqueiro",
+        category = EntityCategory.UNIT,
+        maxHp = 65f,
+        attack = 7f,
+        attackRange = 0.95f,
+        attackCooldown = 1.2f,
+        moveSpeed = 2.55f,
+        radius = 0.35f,
+        footprint = 1,
+        sightRadius = 5.5f,
+        woodCost = 25,
+        foodCost = 35,
+        trainTime = 4.8f,
+        popCost = 1,
+        genieUnitId = 358,
+        minAge = 2
+    ),
     ARCHER(
-        displayName = "Crossbowman",
+        displayName = "Arqueiro",
         category = EntityCategory.UNIT,
         maxHp = 48f,
         attack = 8f,
@@ -107,12 +148,13 @@ enum class EntityKind(
         goldCost = 45,
         trainTime = 6.0f,
         popCost = 1,
-        genieUnitId = 24
+        genieUnitId = 24,
+        minAge = 2
     ),
     CAVALRY(
-        displayName = "Scout Cavalry",
+        displayName = "Cavalaria",
         category = EntityCategory.UNIT,
-        maxHp = 95f,
+        maxHp = 105f,
         attack = 12f,
         attackRange = 1.0f,
         attackCooldown = 1.1f,
@@ -120,13 +162,86 @@ enum class EntityKind(
         radius = 0.42f,
         footprint = 1,
         sightRadius = 7.5f,
-        foodCost = 80,
+        foodCost = 75,
+        goldCost = 45,
         trainTime = 6.5f,
         popCost = 1,
-        genieUnitId = 448
+        genieUnitId = 448,
+        minAge = 2
+    ),
+    MONK(
+        displayName = "Monge",
+        category = EntityCategory.UNIT,
+        maxHp = 45f,
+        attack = 0f,
+        attackRange = 4.8f,
+        attackCooldown = 1.1f,
+        moveSpeed = 2.0f,
+        radius = 0.34f,
+        footprint = 1,
+        sightRadius = 7.5f,
+        goldCost = 100,
+        trainTime = 7.5f,
+        popCost = 1,
+        genieUnitId = 125,
+        minAge = 3
+    ),
+    BATTERING_RAM(
+        displayName = "Aríete",
+        category = EntityCategory.UNIT,
+        maxHp = 220f,
+        attack = 24f,
+        attackRange = 1.05f,
+        attackCooldown = 2.1f,
+        moveSpeed = 1.75f,
+        radius = 0.56f,
+        footprint = 1,
+        sightRadius = 5.0f,
+        woodCost = 160,
+        goldCost = 75,
+        trainTime = 8.0f,
+        popCost = 1,
+        genieUnitId = 35,
+        minAge = 3
+    ),
+    MANGONEL(
+        displayName = "Catapulta",
+        category = EntityCategory.UNIT,
+        maxHp = 95f,
+        attack = 36f,
+        attackRange = 6.8f,
+        attackCooldown = 3.2f,
+        moveSpeed = 1.65f,
+        radius = 0.56f,
+        footprint = 1,
+        sightRadius = 8.5f,
+        woodCost = 160,
+        goldCost = 135,
+        trainTime = 9.0f,
+        popCost = 1,
+        genieUnitId = 280,
+        minAge = 3
+    ),
+    TREBUCHET(
+        displayName = "Trabuco",
+        category = EntityCategory.UNIT,
+        maxHp = 180f,
+        attack = 75f,
+        attackRange = 10.5f,
+        attackCooldown = 4.2f,
+        moveSpeed = 1.25f,
+        radius = 0.66f,
+        footprint = 1,
+        sightRadius = 11.5f,
+        woodCost = 200,
+        goldCost = 200,
+        trainTime = 11.0f,
+        popCost = 2,
+        genieUnitId = 42,
+        minAge = 4
     ),
     HERO(
-        displayName = "Hero",
+        displayName = "Herói",
         category = EntityCategory.UNIT,
         maxHp = 280f,
         attack = 22f,
@@ -142,9 +257,9 @@ enum class EntityKind(
 
     // Buildings
     TOWN_CENTER(
-        displayName = "Town Center",
+        displayName = "Centro da Cidade",
         category = EntityCategory.BUILDING,
-        maxHp = 1200f,
+        maxHp = 1400f,
         attack = 8f,
         attackRange = 6.0f,
         attackCooldown = 1.6f,
@@ -158,7 +273,7 @@ enum class EntityKind(
         genieUnitId = 109
     ),
     HOUSE(
-        displayName = "House",
+        displayName = "Casa",
         category = EntityCategory.BUILDING,
         maxHp = 350f,
         attack = 0f,
@@ -173,7 +288,7 @@ enum class EntityKind(
         genieUnitId = 70
     ),
     MILL(
-        displayName = "Mill",
+        displayName = "Moinho",
         category = EntityCategory.BUILDING,
         maxHp = 450f,
         attack = 0f,
@@ -186,8 +301,36 @@ enum class EntityKind(
         woodCost = 100,
         genieUnitId = 68
     ),
+    LUMBER_CAMP(
+        displayName = "Madeireira",
+        category = EntityCategory.BUILDING,
+        maxHp = 420f,
+        attack = 0f,
+        attackRange = 0f,
+        attackCooldown = 0f,
+        moveSpeed = 0f,
+        radius = 0.88f,
+        footprint = 2,
+        sightRadius = 4.5f,
+        woodCost = 100,
+        genieUnitId = 562
+    ),
+    MINING_CAMP(
+        displayName = "Mineração",
+        category = EntityCategory.BUILDING,
+        maxHp = 420f,
+        attack = 0f,
+        attackRange = 0f,
+        attackCooldown = 0f,
+        moveSpeed = 0f,
+        radius = 0.88f,
+        footprint = 2,
+        sightRadius = 4.5f,
+        woodCost = 100,
+        genieUnitId = 584
+    ),
     BARRACKS(
-        displayName = "Barracks",
+        displayName = "Quartel",
         category = EntityCategory.BUILDING,
         maxHp = 750f,
         attack = 0f,
@@ -200,10 +343,99 @@ enum class EntityKind(
         woodCost = 175,
         genieUnitId = 12
     ),
-    WATCH_TOWER(
-        displayName = "Watch Tower",
+    ARCHERY_RANGE(
+        displayName = "Campo de Arqueiros",
         category = EntityCategory.BUILDING,
-        maxHp = 600f,
+        maxHp = 750f,
+        attack = 0f,
+        attackRange = 0f,
+        attackCooldown = 0f,
+        moveSpeed = 0f,
+        radius = 1.25f,
+        footprint = 3,
+        sightRadius = 5.5f,
+        woodCost = 175,
+        genieUnitId = 87,
+        minAge = 2
+    ),
+    STABLE(
+        displayName = "Estábulo",
+        category = EntityCategory.BUILDING,
+        maxHp = 800f,
+        attack = 0f,
+        attackRange = 0f,
+        attackCooldown = 0f,
+        moveSpeed = 0f,
+        radius = 1.25f,
+        footprint = 3,
+        sightRadius = 5.5f,
+        woodCost = 175,
+        genieUnitId = 101,
+        minAge = 2
+    ),
+    BLACKSMITH(
+        displayName = "Ferreiro",
+        category = EntityCategory.BUILDING,
+        maxHp = 720f,
+        attack = 0f,
+        attackRange = 0f,
+        attackCooldown = 0f,
+        moveSpeed = 0f,
+        radius = 1.15f,
+        footprint = 3,
+        sightRadius = 5.0f,
+        woodCost = 150,
+        genieUnitId = 103,
+        minAge = 2
+    ),
+    MONASTERY(
+        displayName = "Monastério",
+        category = EntityCategory.BUILDING,
+        maxHp = 780f,
+        attack = 0f,
+        attackRange = 0f,
+        attackCooldown = 0f,
+        moveSpeed = 0f,
+        radius = 1.22f,
+        footprint = 3,
+        sightRadius = 6.0f,
+        woodCost = 175,
+        genieUnitId = 104,
+        minAge = 3
+    ),
+    SIEGE_WORKSHOP(
+        displayName = "Oficina de Cerco",
+        category = EntityCategory.BUILDING,
+        maxHp = 850f,
+        attack = 0f,
+        attackRange = 0f,
+        attackCooldown = 0f,
+        moveSpeed = 0f,
+        radius = 1.3f,
+        footprint = 3,
+        sightRadius = 5.5f,
+        woodCost = 200,
+        genieUnitId = 49,
+        minAge = 3
+    ),
+    STONE_WALL(
+        displayName = "Muralha",
+        category = EntityCategory.BUILDING,
+        maxHp = 900f,
+        attack = 0f,
+        attackRange = 0f,
+        attackCooldown = 0f,
+        moveSpeed = 0f,
+        radius = 0.52f,
+        footprint = 1,
+        sightRadius = 3.5f,
+        stoneCost = 10,
+        genieUnitId = 117
+    ),
+    WATCH_TOWER(
+        displayName = "Torre de Vigia",
+        category = EntityCategory.BUILDING,
+        maxHp = 650f,
         attack = 11f,
         attackRange = 6.8f,
         attackCooldown = 1.25f,
@@ -213,12 +445,13 @@ enum class EntityKind(
         sightRadius = 8.5f,
         woodCost = 50,
         stoneCost = 125,
-        genieUnitId = 79
+        genieUnitId = 79,
+        minAge = 2
     ),
     CASTLE(
-        displayName = "Castle",
+        displayName = "Castelo",
         category = EntityCategory.BUILDING,
-        maxHp = 2400f,
+        maxHp = 2600f,
         attack = 18f,
         attackRange = 7.8f,
         attackCooldown = 1.0f,
@@ -228,12 +461,31 @@ enum class EntityKind(
         sightRadius = 10.0f,
         stoneCost = 350,
         popProvided = 20,
-        genieUnitId = 82
+        genieUnitId = 82,
+        minAge = 3
+    ),
+    WONDER(
+        displayName = "Maravilha",
+        category = EntityCategory.BUILDING,
+        maxHp = 4000f,
+        attack = 0f,
+        attackRange = 0f,
+        attackCooldown = 0f,
+        moveSpeed = 0f,
+        radius = 1.85f,
+        footprint = 3,
+        sightRadius = 9.0f,
+        woodCost = 500,
+        goldCost = 500,
+        stoneCost = 500,
+        popProvided = 10,
+        genieUnitId = 276,
+        minAge = 4
     ),
 
-    // Natural resources
+    // Natural resources & Gaia fauna
     TREE(
-        displayName = "Oak Forest",
+        displayName = "Floresta",
         category = EntityCategory.RESOURCE,
         maxHp = 100f,
         attack = 0f,
@@ -248,7 +500,7 @@ enum class EntityKind(
         initialResourceAmount = 150
     ),
     BERRY_BUSH(
-        displayName = "Forage Bush",
+        displayName = "Arbusto de Frutas",
         category = EntityCategory.RESOURCE,
         maxHp = 100f,
         attack = 0f,
@@ -262,8 +514,68 @@ enum class EntityKind(
         resourceKind = ResourceKind.FOOD,
         initialResourceAmount = 175
     ),
+    SHEEP(
+        displayName = "Ovelha",
+        category = EntityCategory.RESOURCE,
+        maxHp = 25f,
+        attack = 0f,
+        attackRange = 0f,
+        attackCooldown = 0f,
+        moveSpeed = 0f,
+        radius = 0.34f,
+        footprint = 1,
+        sightRadius = 0f,
+        genieUnitId = 594,
+        resourceKind = ResourceKind.FOOD,
+        initialResourceAmount = 100
+    ),
+    DEER(
+        displayName = "Cervo",
+        category = EntityCategory.RESOURCE,
+        maxHp = 25f,
+        attack = 0f,
+        attackRange = 0f,
+        attackCooldown = 0f,
+        moveSpeed = 0f,
+        radius = 0.36f,
+        footprint = 1,
+        sightRadius = 0f,
+        genieUnitId = 65,
+        resourceKind = ResourceKind.FOOD,
+        initialResourceAmount = 140
+    ),
+    BOAR(
+        displayName = "Javali Selvagem",
+        category = EntityCategory.RESOURCE,
+        maxHp = 75f,
+        attack = 0f,
+        attackRange = 0f,
+        attackCooldown = 0f,
+        moveSpeed = 0f,
+        radius = 0.38f,
+        footprint = 1,
+        sightRadius = 0f,
+        genieUnitId = 48,
+        resourceKind = ResourceKind.FOOD,
+        initialResourceAmount = 340
+    ),
+    FISH(
+        displayName = "Cardume de Peixes",
+        category = EntityCategory.RESOURCE,
+        maxHp = 50f,
+        attack = 0f,
+        attackRange = 0f,
+        attackCooldown = 0f,
+        moveSpeed = 0f,
+        radius = 0.38f,
+        footprint = 1,
+        sightRadius = 0f,
+        genieUnitId = 455,
+        resourceKind = ResourceKind.FOOD,
+        initialResourceAmount = 225
+    ),
     GOLD_MINE(
-        displayName = "Gold Mine",
+        displayName = "Mina de Ouro",
         category = EntityCategory.RESOURCE,
         maxHp = 100f,
         attack = 0f,
@@ -278,7 +590,7 @@ enum class EntityKind(
         initialResourceAmount = 450
     ),
     STONE_MINE(
-        displayName = "Stone Quarry",
+        displayName = "Pedreira",
         category = EntityCategory.RESOURCE,
         maxHp = 100f,
         attack = 0f,
@@ -300,7 +612,15 @@ enum class UnitOrderType {
     GATHER,
     RETURN_RESOURCE,
     BUILD,
-    ATTACK
+    ATTACK,
+    HEAL
+}
+
+enum class ProjectileKind {
+    ARROW,
+    FIRE_ARROW,
+    BOULDER,
+    TREBUCHET_ROCK
 }
 
 data class ResourcePool(
@@ -315,11 +635,24 @@ data class ResourcePool(
             gold >= kind.goldCost &&
             stone >= kind.stoneCost
 
+    fun canAffordCost(cost: ResourcePool): Boolean =
+        wood >= cost.wood &&
+            food >= cost.food &&
+            gold >= cost.gold &&
+            stone >= cost.stone
+
     fun spend(kind: EntityKind) {
         wood -= kind.woodCost
         food -= kind.foodCost
         gold -= kind.goldCost
         stone -= kind.stoneCost
+    }
+
+    fun spendCost(cost: ResourcePool) {
+        wood -= cost.wood
+        food -= cost.food
+        gold -= cost.gold
+        stone -= cost.stone
     }
 
     fun add(kind: ResourceKind, amount: Int) {
@@ -392,7 +725,40 @@ data class Projectile(
     val targetEntityId: Int,
     val damage: Float,
     var progress: Float = 0f,
-    val duration: Float = 0.45f
+    val duration: Float = 0.45f,
+    val kind: ProjectileKind = ProjectileKind.ARROW,
+    val splashRadius: Float = 0f,
+    val buildingDamageMultiplier: Float = 1f
+)
+
+data class CorpseEffect(
+    val kind: EntityKind,
+    val faction: Faction,
+    val x: Float,
+    val y: Float,
+    val facingX: Float,
+    val facingY: Float,
+    val heroSpriteSlug: String? = null,
+    val ageTier: Int = 2,
+    var age: Float = 0f,
+    val maxAge: Float = 6.0f
+)
+
+data class RubbleEffect(
+    val kind: EntityKind,
+    val arch: ArchitectureSet,
+    val x: Float,
+    val y: Float,
+    var age: Float = 0f,
+    val maxAge: Float = 28.0f
+)
+
+data class AmbientBird(
+    var x: Float,
+    var y: Float,
+    var vx: Float,
+    var vy: Float,
+    var phase: Float = 0f
 )
 
 data class GroundRipple(
@@ -447,6 +813,7 @@ enum class SoundEvent {
     BUILD_COMPLETE,
     UNIT_READY,
     DEPOSIT,
+    AGE_UP,
     VICTORY,
     DEFEAT
 }

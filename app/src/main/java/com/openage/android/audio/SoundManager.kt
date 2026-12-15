@@ -3,38 +3,132 @@ package com.openage.android.audio
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.MediaPlayer
+import com.openage.android.engine.assets.DecodedAudioFormat
 import com.openage.android.engine.assets.WwisePackIndex
 import com.openage.android.engine.gamestate.SoundEvent
+import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
 
 /**
- * Native Android PCM audio engine using AudioTrack.
- * Integrates with [WwisePackIndex] to detect installed AoE2:DE Wwise `.pck` audio packs
- * while providing zero-crash native SFX feedback across all Android devices.
+ * Native Android audio engine playing real decoded Wwise `.pck`/`.wem` audio clips & background
+ * music from the installed AoE2:DE pack (via MediaPlayer / AudioTrack), with seamless fallback to
+ * medieval harmonic synthesis when a specific event has no decodable Wwise clip.
  */
 class SoundManager {
     @Volatile
     var muted: Boolean = false
+        set(value) {
+            field = value
+            if (value) {
+                stopMusic()
+            } else {
+                startMusicIfAvailable()
+            }
+        }
 
     @Volatile
     private var wwiseIndex: WwisePackIndex? = null
 
+    @Volatile
+    private var sfxFiles: List<File> = emptyList()
+
+    @Volatile
+    private var musicFiles: List<File> = emptyList()
+
+    private var musicPlayer: MediaPlayer? = null
+    private var musicIndex = 0
+
     private val executor = Executors.newSingleThreadExecutor()
     private val sampleRate = 22050
 
-    fun attachWwiseIndex(index: WwisePackIndex) {
+    fun attachWwiseIndex(index: WwisePackIndex, cacheDir: File? = null) {
         wwiseIndex = index
+        val targetCache = cacheDir ?: return
+        executor.execute {
+            runCatching {
+                val outDir = File(targetCache, "wwise_decoded").apply { mkdirs() }
+                val (sfxClips, musicClips) = index.extractPlayableAudioClips(maxSfx = 12, maxMusic = 4)
+                val writtenSfx = ArrayList<File>()
+                sfxClips.forEachIndexed { idx, clip ->
+                    val ext = if (clip.format == DecodedAudioFormat.OGG_OPUS) "ogg" else "wav"
+                    val f = File(outDir, "sfx_${idx}_${clip.streamId}.$ext")
+                    f.writeBytes(clip.bytes)
+                    writtenSfx.add(f)
+                }
+                val writtenMusic = ArrayList<File>()
+                musicClips.forEachIndexed { idx, clip ->
+                    val ext = if (clip.format == DecodedAudioFormat.OGG_OPUS) "ogg" else "wav"
+                    val f = File(outDir, "music_${idx}_${clip.streamId}.$ext")
+                    f.writeBytes(clip.bytes)
+                    writtenMusic.add(f)
+                }
+                sfxFiles = writtenSfx
+                musicFiles = writtenMusic
+                if (!muted && writtenMusic.isNotEmpty()) {
+                    startMusicIfAvailable()
+                }
+            }
+        }
     }
 
     fun indexedWwisePacks(): Int = wwiseIndex?.summary?.packCount ?: 0
+
+    fun startMusicIfAvailable() {
+        val tracks = musicFiles
+        if (muted || tracks.isEmpty()) return
+        executor.execute {
+            runCatching {
+                if (musicPlayer?.isPlaying == true) return@runCatching
+                stopMusicInternal()
+                val file = tracks[musicIndex % tracks.size]
+                musicIndex = (musicIndex + 1) % tracks.size
+                val mp = MediaPlayer()
+                mp.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                mp.setDataSource(file.absolutePath)
+                mp.setVolume(0.32f, 0.32f)
+                mp.setOnCompletionListener {
+                    if (!muted) startMusicIfAvailable()
+                }
+                mp.prepare()
+                mp.start()
+                musicPlayer = mp
+            }
+        }
+    }
+
+    fun stopMusic() {
+        executor.execute {
+            runCatching { stopMusicInternal() }
+        }
+    }
+
+    private fun stopMusicInternal() {
+        musicPlayer?.let { mp ->
+            runCatching {
+                if (mp.isPlaying) mp.stop()
+                mp.release()
+            }
+        }
+        musicPlayer = null
+    }
 
     fun play(event: SoundEvent) {
         if (muted) return
         executor.execute {
             runCatching {
+                val clips = sfxFiles
+                if (clips.isNotEmpty() && playExtractedSfx(clips[event.ordinal % clips.size])) {
+                    return@runCatching
+                }
                 when (event) {
                     SoundEvent.SELECT -> playTone(520.0, 620.0, 0.06f, 0.16f)
                     SoundEvent.MOVE_ORDER -> playTone(380.0, 480.0, 0.08f, 0.18f)
@@ -44,11 +138,37 @@ class SoundManager {
                     SoundEvent.BUILD_COMPLETE -> playChord(doubleArrayOf(392.0, 493.88, 587.33), 0.22f, 0.18f)
                     SoundEvent.UNIT_READY -> playChord(doubleArrayOf(440.0, 554.37), 0.16f, 0.16f)
                     SoundEvent.DEPOSIT -> playTone(660.0, 880.0, 0.07f, 0.12f)
+                    SoundEvent.AGE_UP -> playChord(doubleArrayOf(293.66, 440.0, 587.33, 880.0), 0.36f, 0.22f)
                     SoundEvent.VICTORY -> playChord(doubleArrayOf(392.0, 493.88, 587.33, 783.99), 0.45f, 0.22f)
                     SoundEvent.DEFEAT -> playChord(doubleArrayOf(293.66, 261.63, 220.0), 0.45f, 0.22f)
                 }
             }
         }
+    }
+
+    private fun playExtractedSfx(file: File): Boolean {
+        if (!file.isFile) return false
+        return runCatching {
+            val mp = MediaPlayer()
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            mp.setDataSource(file.absolutePath)
+            mp.setVolume(0.7f, 0.7f)
+            mp.setOnCompletionListener { player ->
+                runCatching { player.release() }
+            }
+            mp.setOnErrorListener { player, _, _ ->
+                runCatching { player.release() }
+                true
+            }
+            mp.prepare()
+            mp.start()
+            true
+        }.getOrDefault(false)
     }
 
     private fun playTone(startFreq: Double, endFreq: Double, durationSec: Float, volume: Float) {
@@ -116,6 +236,7 @@ class SoundManager {
     }
 
     fun release() {
+        stopMusicInternal()
         executor.shutdownNow()
     }
 }

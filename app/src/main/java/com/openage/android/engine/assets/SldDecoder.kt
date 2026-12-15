@@ -2,9 +2,11 @@ package com.openage.android.engine.assets
 
 import android.graphics.Bitmap
 import java.io.File
+import java.io.RandomAccessFile
 
 /**
- * Decoded AoE2:DE SLD sprite frame including hotspot coordinates relative to the cropped layer.
+ * Decoded AoE2:DE SLD sprite frame including hotspot coordinates relative to the cropped canvas
+ * and optional composited BC4 shadow layer.
  */
 data class DecodedSldFrame(
     val width: Int,
@@ -12,11 +14,20 @@ data class DecodedSldFrame(
     val hotspotX: Int,
     val hotspotY: Int,
     val frameCount: Int,
-    val argbPixels: IntArray
+    val argbPixels: IntArray,
+    val hasShadow: Boolean = false
 ) {
     fun toAndroidBitmap(): Bitmap =
         Bitmap.createBitmap(argbPixels, width, height, Bitmap.Config.ARGB_8888)
 }
+
+/**
+ * Batch of decoded SLD frames extracted in a single sequential pass (preserving inter-frame delta compression).
+ */
+data class DecodedSldBatch(
+    val totalFrameCount: Int,
+    val frames: Map<Int, DecodedSldFrame>
+)
 
 /**
  * Pure Kotlin AoE2:DE SLD v4 sprite decoder ported directly from openage's SLD specification
@@ -26,8 +37,9 @@ data class DecodedSldFrame(
  * - SLDX header & variable header_size
  * - Frame headers with canvas dimensions & hotspots
  * - MAIN (BC1) layer, SHADOW (BC4) layer, PLAYERCOLOR (BC4) mask layer
- * - Inter-frame delta block reuse (`flag0 & 0x80`)
- * - Real-time faction playercolor tinting over the main sprite
+ * - Inter-frame delta block reuse (`flag0 & 0x80`) across MAIN, SHADOW, and PLAYERCOLOR
+ * - Real-time faction playercolor tinting & authentic ground shadow compositing
+ * - Single-pass multi-frame batch decoding for smooth directional unit animations
  */
 object SldDecoder {
     private const val LAYER_MAIN = 0x01
@@ -43,24 +55,76 @@ object SldDecoder {
         val offsetY: Int,
         val hotspotX: Int,
         val hotspotY: Int,
-        val blocks: Array<IntArray> // each block is 16 ARGB pixels (BC1) or 16 intensity bytes 0..255 (BC4)
+        val blocks: Array<IntArray> // each block is 16 ARGB pixels (BC1) or 16 intensity values 0..255 (BC4)
     )
+
+    fun peekFrameCount(file: File): Int {
+        if (!file.isFile || file.length() < 16L) return 0
+        return runCatching {
+            val header = ByteArray(16)
+            RandomAccessFile(file, "r").use { raf ->
+                if (raf.read(header) < 16) return 0
+            }
+            peekFrameCount(header)
+        }.getOrDefault(0)
+    }
+
+    fun peekFrameCount(data: ByteArray): Int {
+        if (data.size < 16) return 0
+        if (data[0] != 'S'.code.toByte() ||
+            data[1] != 'L'.code.toByte() ||
+            data[2] != 'D'.code.toByte() ||
+            data[3] != 'X'.code.toByte()
+        ) {
+            return 0
+        }
+        return u16(data, 6)
+    }
 
     fun decodeFile(
         file: File,
         targetFrameIndex: Int = 0,
-        playerColorArgb: Int? = null
+        playerColorArgb: Int? = null,
+        includeShadow: Boolean = true
     ): DecodedSldFrame? {
         if (!file.isFile || file.length() < 16L) return null
-        return runCatching { decode(file.readBytes(), targetFrameIndex, playerColorArgb) }.getOrNull()
+        return runCatching {
+            decode(file.readBytes(), targetFrameIndex, playerColorArgb, includeShadow)
+        }.getOrNull()
     }
 
     fun decode(
         data: ByteArray,
         targetFrameIndex: Int = 0,
-        playerColorArgb: Int? = null
+        playerColorArgb: Int? = null,
+        includeShadow: Boolean = true
     ): DecodedSldFrame? {
-        if (data.size < 16) return null
+        val total = peekFrameCount(data)
+        if (total <= 0) return null
+        val clamped = targetFrameIndex.coerceIn(0, total - 1)
+        val batch = decodeFrames(data, setOf(clamped), playerColorArgb, includeShadow) ?: return null
+        return batch.frames[clamped]
+    }
+
+    fun decodeFramesFile(
+        file: File,
+        targetIndices: Set<Int>,
+        playerColorArgb: Int? = null,
+        includeShadow: Boolean = true
+    ): DecodedSldBatch? {
+        if (!file.isFile || file.length() < 16L || targetIndices.isEmpty()) return null
+        return runCatching {
+            decodeFrames(file.readBytes(), targetIndices, playerColorArgb, includeShadow)
+        }.getOrNull()
+    }
+
+    fun decodeFrames(
+        data: ByteArray,
+        targetIndices: Set<Int>,
+        playerColorArgb: Int? = null,
+        includeShadow: Boolean = true
+    ): DecodedSldBatch? {
+        if (data.size < 16 || targetIndices.isEmpty()) return null
         if (data[0] != 'S'.code.toByte() ||
             data[1] != 'L'.code.toByte() ||
             data[2] != 'D'.code.toByte() ||
@@ -73,16 +137,25 @@ object SldDecoder {
         val headerSize = u16(data, 10).coerceAtLeast(16)
         if (frameCount <= 0 || headerSize >= data.size) return null
 
-        val clampedTarget = targetFrameIndex.coerceIn(0, frameCount - 1)
+        val validTargets = targetIndices.filter { it in 0 until frameCount }.toHashSet()
+        if (validTargets.isEmpty()) return null
+        val maxTarget = validTargets.maxOrNull() ?: return null
 
         var currentOffset = headerSize
         var prevMain: DecodedLayerBlocks? = null
+        var prevShadow: DecodedLayerBlocks? = null
         var prevPlayerColor: DecodedLayerBlocks? = null
 
-        var targetMain: DecodedLayerBlocks? = null
-        var targetPlayerColor: DecodedLayerBlocks? = null
+        val outFrames = LinkedHashMap<Int, DecodedSldFrame>(validTargets.size)
+        val layerFlags = intArrayOf(
+            LAYER_MAIN,
+            LAYER_SHADOW,
+            LAYER_OUTLINE,
+            LAYER_DAMAGE,
+            LAYER_PLAYERCOLOR
+        )
 
-        for (i in 0 until frameCount) {
+        for (i in 0..maxTarget) {
             if (currentOffset + 12 > data.size) break
 
             val canvasHotX = u16(data, currentOffset + 4)
@@ -99,19 +172,12 @@ object SldDecoder {
             var mainOffY = 0
 
             var currentMain: DecodedLayerBlocks? = null
+            var currentShadow: DecodedLayerBlocks? = null
             var currentPc: DecodedLayerBlocks? = null
-
-            val layerFlags = intArrayOf(
-                LAYER_MAIN,
-                LAYER_SHADOW,
-                LAYER_OUTLINE,
-                LAYER_DAMAGE,
-                LAYER_PLAYERCOLOR
-            )
 
             for (layerFlag in layerFlags) {
                 if ((frameType and layerFlag) == 0) continue
-                if (currentOffset + 4 > data.size) return null
+                if (currentOffset + 4 > data.size) return DecodedSldBatch(frameCount, outFrames)
 
                 val startOffset = currentOffset
                 val layerLength = u32(data, currentOffset)
@@ -119,7 +185,7 @@ object SldDecoder {
 
                 when (layerFlag) {
                     LAYER_MAIN -> {
-                        if (currentOffset + 12 > data.size) return null
+                        if (currentOffset + 12 > data.size) return DecodedSldBatch(frameCount, outFrames)
                         val offX1 = u16(data, currentOffset)
                         val offY1 = u16(data, currentOffset + 2)
                         val offX2 = u16(data, currentOffset + 4)
@@ -156,8 +222,45 @@ object SldDecoder {
                         prevMain = currentMain
                     }
 
-                    LAYER_SHADOW, LAYER_OUTLINE, LAYER_DAMAGE -> {
-                        // Skip non-composited layers quickly while preserving offset alignment
+                    LAYER_SHADOW -> {
+                        if (includeShadow && currentOffset + 12 <= data.size) {
+                            val offX1 = u16(data, currentOffset)
+                            val offY1 = u16(data, currentOffset + 2)
+                            val offX2 = u16(data, currentOffset + 4)
+                            val offY2 = u16(data, currentOffset + 6)
+                            val flag0 = data[currentOffset + 8].toInt() and 0xFF
+                            currentOffset += 10
+
+                            val shadowW = (offX2 - offX1).coerceAtLeast(0)
+                            val shadowH = (offY2 - offY1).coerceAtLeast(0)
+                            val shadowHotX = canvasHotX - offX1
+                            val shadowHotY = canvasHotY - offY1
+
+                            val cmdCount = u16(data, currentOffset)
+                            val cmdOffset = currentOffset + 2
+                            val dataOffset = cmdOffset + cmdCount * 2
+                            val prev = if ((flag0 and 0x80) != 0 && frameIndex > 0) prevShadow else null
+
+                            currentShadow = decodeLayer(
+                                data = data,
+                                width = shadowW,
+                                height = shadowH,
+                                offsetX = offX1,
+                                offsetY = offY1,
+                                hotspotX = shadowHotX,
+                                hotspotY = shadowHotY,
+                                cmdCount = cmdCount,
+                                cmdOffset = cmdOffset,
+                                dataOffset = dataOffset,
+                                isBc4 = true,
+                                previous = prev
+                            )
+                            prevShadow = currentShadow
+                        }
+                    }
+
+                    LAYER_OUTLINE, LAYER_DAMAGE -> {
+                        // Skip non-composited layers quickly while preserving 4-byte alignment
                     }
 
                     LAYER_PLAYERCOLOR -> {
@@ -193,30 +296,45 @@ object SldDecoder {
                 if (rem != 0) currentOffset += (4 - rem)
             }
 
-            if (i == clampedTarget) {
-                targetMain = currentMain
-                targetPlayerColor = currentPc
-                break
+            if (i in validTargets && currentMain != null && currentMain.width > 0 && currentMain.height > 0) {
+                composeFrame(
+                    mainLayer = currentMain,
+                    shadowLayer = if (includeShadow) currentShadow else null,
+                    playerColorLayer = currentPc,
+                    playerColorArgb = playerColorArgb,
+                    canvasHotX = canvasHotX,
+                    canvasHotY = canvasHotY,
+                    frameCount = frameCount
+                )?.let { outFrames[i] = it }
             }
         }
 
-        val mainLayer = targetMain ?: return null
-        if (mainLayer.width <= 0 || mainLayer.height <= 0) return null
+        return DecodedSldBatch(frameCount, outFrames)
+    }
 
-        val pixels = blocksToArgb(mainLayer)
+    private fun composeFrame(
+        mainLayer: DecodedLayerBlocks,
+        shadowLayer: DecodedLayerBlocks?,
+        playerColorLayer: DecodedLayerBlocks?,
+        playerColorArgb: Int?,
+        canvasHotX: Int,
+        canvasHotY: Int,
+        frameCount: Int
+    ): DecodedSldFrame? {
+        val mainPixels = blocksToArgb(mainLayer)
 
         // Composite faction playercolor tint using the BC4 playercolor mask
-        if (playerColorArgb != null && targetPlayerColor != null &&
-            targetPlayerColor.width == mainLayer.width &&
-            targetPlayerColor.height == mainLayer.height
+        if (playerColorArgb != null && playerColorLayer != null &&
+            playerColorLayer.width == mainLayer.width &&
+            playerColorLayer.height == mainLayer.height
         ) {
-            val maskPixels = blocksToArgb(targetPlayerColor)
+            val maskPixels = blocksToArgb(playerColorLayer)
             val tintR = (playerColorArgb ushr 16) and 0xFF
             val tintG = (playerColorArgb ushr 8) and 0xFF
             val tintB = playerColorArgb and 0xFF
 
-            for (idx in pixels.indices) {
-                val mainPx = pixels[idx]
+            for (idx in mainPixels.indices) {
+                val mainPx = mainPixels[idx]
                 val mainA = (mainPx ushr 24) and 0xFF
                 if (mainA == 0) continue
 
@@ -227,7 +345,6 @@ object SldDecoder {
                 val mg = (mainPx ushr 8) and 0xFF
                 val mb = mainPx and 0xFF
 
-                // Preserve luminance detail from main sprite while tinting with faction color
                 val lum = (mr * 77 + mg * 150 + mb * 29) ushr 8
                 val shade = (lum / 180f).coerceIn(0.28f, 1.25f)
                 val targetR = (tintR * shade).toInt().coerceIn(0, 255)
@@ -239,17 +356,102 @@ object SldDecoder {
                 val outR = (mr * inv + targetR * blend).toInt().coerceIn(0, 255)
                 val outG = (mg * inv + targetG * blend).toInt().coerceIn(0, 255)
                 val outB = (mb * inv + targetB * blend).toInt().coerceIn(0, 255)
-                pixels[idx] = (mainA shl 24) or (outR shl 16) or (outG shl 8) or outB
+                mainPixels[idx] = (mainA shl 24) or (outR shl 16) or (outG shl 8) or outB
+            }
+        }
+
+        // Fast path when no valid shadow layer exists
+        if (shadowLayer == null || shadowLayer.width <= 0 || shadowLayer.height <= 0) {
+            return DecodedSldFrame(
+                width = mainLayer.width,
+                height = mainLayer.height,
+                hotspotX = mainLayer.hotspotX,
+                hotspotY = mainLayer.hotspotY,
+                frameCount = frameCount,
+                argbPixels = mainPixels,
+                hasShadow = false
+            )
+        }
+
+        // Compute union bounds of MAIN and SHADOW layers on the SLD canvas
+        val minX = minOf(mainLayer.offsetX, shadowLayer.offsetX)
+        val minY = minOf(mainLayer.offsetY, shadowLayer.offsetY)
+        val maxX = maxOf(mainLayer.offsetX + mainLayer.width, shadowLayer.offsetX + shadowLayer.width)
+        val maxY = maxOf(mainLayer.offsetY + mainLayer.height, shadowLayer.offsetY + shadowLayer.height)
+        val unionW = (maxX - minX).coerceAtLeast(1)
+        val unionH = (maxY - minY).coerceAtLeast(1)
+
+        // Guard against corrupt oversized offsets
+        if (unionW > 1024 || unionH > 1024) {
+            return DecodedSldFrame(
+                width = mainLayer.width,
+                height = mainLayer.height,
+                hotspotX = mainLayer.hotspotX,
+                hotspotY = mainLayer.hotspotY,
+                frameCount = frameCount,
+                argbPixels = mainPixels,
+                hasShadow = false
+            )
+        }
+
+        val out = IntArray(unionW * unionH)
+
+        // 1. Blit BC4 ground shadow layer underneath
+        val shadowPixels = blocksToArgb(shadowLayer)
+        val sOffX = shadowLayer.offsetX - minX
+        val sOffY = shadowLayer.offsetY - minY
+        for (sy in 0 until shadowLayer.height) {
+            val dstRow = (sOffY + sy) * unionW + sOffX
+            val srcRow = sy * shadowLayer.width
+            for (sx in 0 until shadowLayer.width) {
+                val intensity = shadowPixels[srcRow + sx] and 0xFF
+                if (intensity > 4) {
+                    val alpha = ((intensity * 116) / 255).coerceIn(0, 130)
+                    out[dstRow + sx] = (alpha shl 24) or 0x000A0806
+                }
+            }
+        }
+
+        // 2. Alpha-composite MAIN sprite over shadow
+        val mOffX = mainLayer.offsetX - minX
+        val mOffY = mainLayer.offsetY - minY
+        for (my in 0 until mainLayer.height) {
+            val dstRow = (mOffY + my) * unionW + mOffX
+            val srcRow = my * mainLayer.width
+            for (mx in 0 until mainLayer.width) {
+                val srcPx = mainPixels[srcRow + mx]
+                val srcA = (srcPx ushr 24) and 0xFF
+                if (srcA == 0) continue
+                if (srcA == 255) {
+                    out[dstRow + mx] = srcPx
+                } else {
+                    val dstPx = out[dstRow + mx]
+                    val dstA = (dstPx ushr 24) and 0xFF
+                    if (dstA == 0) {
+                        out[dstRow + mx] = srcPx
+                    } else {
+                        val invA = 255 - srcA
+                        val outA = srcA + ((dstA * invA) ushr 8)
+                        val outR = (((srcPx ushr 16) and 0xFF) * srcA + ((dstPx ushr 16) and 0xFF) * invA) ushr 8
+                        val outG = (((srcPx ushr 8) and 0xFF) * srcA + ((dstPx ushr 8) and 0xFF) * invA) ushr 8
+                        val outB = ((srcPx and 0xFF) * srcA + (dstPx and 0xFF) * invA) ushr 8
+                        out[dstRow + mx] = (outA.coerceIn(0, 255) shl 24) or
+                            (outR.coerceIn(0, 255) shl 16) or
+                            (outG.coerceIn(0, 255) shl 8) or
+                            outB.coerceIn(0, 255)
+                    }
+                }
             }
         }
 
         return DecodedSldFrame(
-            width = mainLayer.width,
-            height = mainLayer.height,
-            hotspotX = mainLayer.hotspotX,
-            hotspotY = mainLayer.hotspotY,
+            width = unionW,
+            height = unionH,
+            hotspotX = canvasHotX - minX,
+            hotspotY = canvasHotY - minY,
             frameCount = frameCount,
-            argbPixels = pixels
+            argbPixels = out,
+            hasShadow = true
         )
     }
 

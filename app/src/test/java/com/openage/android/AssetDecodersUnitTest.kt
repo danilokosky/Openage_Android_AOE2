@@ -3,21 +3,33 @@ package com.openage.android
 import com.openage.android.engine.assets.CampaignCatalog
 import com.openage.android.engine.assets.ClassicPackDefaults
 import com.openage.android.engine.assets.DdsDecoder
+import com.openage.android.engine.assets.DecodedAudioFormat
+import com.openage.android.engine.assets.GenieDatLoader
 import com.openage.android.engine.assets.GoogleDriveUrlResolver
 import com.openage.android.engine.assets.LocalizationStore
+import com.openage.android.engine.assets.ScenarioAndRmsLoader
 import com.openage.android.engine.assets.SldDecoder
+import com.openage.android.engine.assets.SpriteDirectionMath
 import com.openage.android.engine.assets.WwisePackIndex
+import com.openage.android.engine.gamestate.ArchitectureSet
+import com.openage.android.engine.gamestate.Entity
 import com.openage.android.engine.gamestate.EntityKind
 import com.openage.android.engine.gamestate.Faction
 import com.openage.android.engine.gamestate.GameMode
 import com.openage.android.engine.gamestate.GameSimulation
 import com.openage.android.engine.gamestate.GameStatus
+import com.openage.android.engine.gamestate.MapBiome
+import com.openage.android.engine.gamestate.MapGenerator
+import com.openage.android.engine.gamestate.TerrainType
+import com.openage.android.engine.gamestate.UnitOrderType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.zip.Deflater
 
 class AssetDecodersUnitTest {
 
@@ -211,5 +223,312 @@ class AssetDecodersUnitTest {
         val hero = sim.entities.firstOrNull { it.faction == Faction.PLAYER && it.kind == EntityKind.HERO }
         assertNotNull("Expected campaign Hero to spawn", hero)
         assertEquals("William Wallace", hero!!.customName)
+        assertEquals(MapBiome.HIGHLANDS, sim.biome)
+        assertTrue("Expected grazing sheep or deer on Highlands map", sim.entities.any { it.kind == EntityKind.SHEEP || it.kind == EntityKind.DEER })
+
+        // Verify Saladin uses Arabian Desert Oasis biome with Middle Eastern architecture
+        val saladin = CampaignCatalog.classicCampaigns.first { it.id == "cam3" }
+        sim.startCampaignMission(saladin.missions.first())
+        assertEquals(MapBiome.DESERT_OASIS, sim.biome)
+        assertEquals(ArchitectureSet.ORIE, sim.biome.primaryArch)
+    }
+
+    @Test
+    fun sldDecoderHandlesMultiFrameDeltaAndShadowLayer() {
+        // Build 2-frame SLDX: Frame 0 has MAIN (4x4 green) + SHADOW (4x4 shifted +4px right);
+        // Frame 1 uses delta skip (flag0 = 0x80) to reuse Frame 0 MAIN block!
+        val out = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN)
+        out.put('S'.code.toByte()); out.put('L'.code.toByte()); out.put('D'.code.toByte()); out.put('X'.code.toByte())
+        out.putShort(4) // version
+        out.putShort(2) // frameCount = 2
+        out.putShort(0) // unknown1
+        out.putShort(16) // headerSize
+        out.putShort(0); out.putShort(0)
+
+        fun align4() {
+            val rem = (out.position() - 16) and 3
+            if (rem != 0) {
+                repeat(4 - rem) { out.put(0) }
+            }
+        }
+
+        // Frame 0: MAIN + SHADOW (0x01 | 0x02)
+        out.putShort(12); out.putShort(8) // canvas W, H
+        out.putShort(4); out.putShort(4) // hotspot
+        out.put((0x01 or 0x02).toByte()); out.put(0); out.putShort(0)
+
+        // Frame 0 MAIN layer (offset 0..4, 0..4): pure green 0x07E0
+        out.putInt(4 + 10 + 2 + 2 + 8)
+        out.putShort(0); out.putShort(0); out.putShort(4); out.putShort(4)
+        out.put(0); out.put(0)
+        out.putShort(1); out.put(0); out.put(1)
+        out.putShort(0x07E0.toShort()); out.putShort(0x0000.toShort()); out.putInt(0)
+        align4()
+
+        // Frame 0 SHADOW layer (offset 4..8, 0..4): BC4 full shadow intensity 255
+        out.putInt(4 + 10 + 2 + 2 + 8)
+        out.putShort(4); out.putShort(0); out.putShort(8); out.putShort(4)
+        out.put(0); out.put(0)
+        out.putShort(1); out.put(0); out.put(1)
+        out.put(0xFF.toByte()); out.put(0x00.toByte())
+        out.put(0); out.put(0); out.put(0); out.put(0); out.put(0); out.put(0)
+        align4()
+
+        // Frame 1: MAIN only, flag0 = 0x80 (delta reuse), skip=1 draw=0
+        out.putShort(12); out.putShort(8)
+        out.putShort(4); out.putShort(4)
+        out.put(0x01.toByte()); out.put(0); out.putShort(1)
+
+        out.putInt(4 + 10 + 2 + 2)
+        out.putShort(0); out.putShort(0); out.putShort(4); out.putShort(4)
+        out.put(0x80.toByte()); out.put(0)
+        out.putShort(1); out.put(1); out.put(0) // skip 1 block from Frame 0, draw 0
+        align4()
+
+        val batch = SldDecoder.decodeFrames(out.array(), setOf(0, 1), playerColorArgb = null, includeShadow = true)
+        assertNotNull(batch)
+        assertEquals(2, batch!!.totalFrameCount)
+
+        val f0 = batch.frames[0]
+        assertNotNull(f0)
+        assertTrue("Frame 0 should composite BC4 shadow", f0!!.hasShadow)
+        assertEquals("Union width of main(0..4) + shadow(4..8) should be 8", 8, f0.width)
+        val shadowPx = f0.argbPixels[5] // inside shadow region x=5, y=0
+        val shadowAlpha = (shadowPx ushr 24) and 0xFF
+        assertTrue("Expected translucent shadow alpha > 40, got $shadowAlpha", shadowAlpha in 40..160)
+
+        val f1 = batch.frames[1]
+        assertNotNull(f1)
+        val greenPx = f1!!.argbPixels[0]
+        val g = (greenPx ushr 8) and 0xFF
+        assertTrue("Frame 1 delta reuse should preserve green pixel (g=$g)", g > 200)
+    }
+
+    @Test
+    fun spriteDirectionMathMapsIsometricCompassAndSubsamples240FrameUnits() {
+        // Angle 0 = South (+1, +1), 2 = West (-1, +1), 4 = North (-1, -1), 6 = East (+1, -1)
+        assertEquals(0, SpriteDirectionMath.worldFacingToAngleIndex(1f, 1f, 8))
+        assertEquals(2, SpriteDirectionMath.worldFacingToAngleIndex(-1f, 1f, 8))
+        assertEquals(4, SpriteDirectionMath.worldFacingToAngleIndex(-1f, -1f, 8))
+        assertEquals(6, SpriteDirectionMath.worldFacingToAngleIndex(1f, -1f, 8))
+
+        val plan = SpriteDirectionMath.planSampledFrames(
+            totalFrameCount = 240,
+            isDirectionalUnit = true,
+            isAnimatedProp = false,
+            maxAngles = 8,
+            maxFramesPerAngle = 6
+        )
+        assertEquals(8, plan.angleCount)
+        assertTrue(plan.isLooping)
+        assertEquals(48, plan.allUniqueIndices().size)
+    }
+
+    @Test
+    fun scenarioAndRmsLoaderParsesDeflatedTerrainAndOfficialRmsScript() {
+        // 1. Build a synthetic .aoe2scenario binary containing a 48x48 3-byte Genie terrain grid
+        val dim = 48
+        val payload = ByteBuffer.allocate(32 + 8 + dim * dim * 3).order(ByteOrder.LITTLE_ENDIAN)
+        payload.position(32)
+        payload.putInt(dim)
+        payload.putInt(dim)
+        for (y in 0 until dim) {
+            for (x in 0 until dim) {
+                val terrainId = if (x == 24) 1 else if (x > 30) 14 else 0 // water river + desert sand + grass
+                val elev = if (y > 30) 4 else 0
+                payload.put(terrainId.toByte())
+                payload.put(elev.toByte())
+                payload.put(0.toByte())
+            }
+        }
+        val deflated = rawDeflate(payload.array())
+        val scenario = ByteBuffer.allocate(8 + 12 + deflated.size).order(ByteOrder.LITTLE_ENDIAN)
+        scenario.put("1.21".toByteArray(Charsets.US_ASCII))
+        scenario.putInt(12) // header length
+        scenario.put(ByteArray(12))
+        scenario.put(deflated)
+
+        val parsed = ScenarioAndRmsLoader.parseScenarioBinary(scenario.array(), targetSize = 48)
+        assertNotNull("Expected synthetic .aoe2scenario to parse cleanly", parsed)
+        assertEquals(48, parsed!!.sourceWidth)
+        assertEquals(TerrainType.WATER, parsed.terrains[10 * 48 + 24])
+        assertTrue("Expected elevated terrain preserved", parsed.elevations[35 * 48 + 10] > 0.5f)
+
+        // 2. Parse an official-style Arena.rms script and generate a walled map with Boars
+        val rmsText = """
+            <LAND_GENERATION>
+            base_terrain GRASS
+            <ELEVATION_GENERATION>
+            create_elevation 4 { base_terrain GRASS }
+            <OBJECTS_GENERATION>
+            create_object STONE_WALL {}
+            create_object BOAR {}
+        """.trimIndent()
+        val rms = ScenarioAndRmsLoader.parseRmsText("Arena.rms", rmsText)
+        assertTrue(rms.hasWalls)
+        assertTrue(rms.hasBoar)
+        assertTrue(rms.hasElevatedHills)
+
+        val map = MapGenerator.generateFromRms(rms, seed = 4242L, size = 48)
+        assertTrue("Expected Arena RMS to spawn stone walls", map.initialEntities.any { it.kind == EntityKind.STONE_WALL })
+        assertTrue("Expected Arena RMS to spawn wild boars", map.initialEntities.any { it.kind == EntityKind.BOAR })
+    }
+
+    @Test
+    fun genieDatLoaderInflatesAndParsesOfficialDatHeader() {
+        val raw = ByteBuffer.allocate(256).order(ByteOrder.LITTLE_ENDIAN)
+        raw.put("VER 7.4\u0000".toByteArray(Charsets.US_ASCII))
+        raw.putShort(8, 32)
+        raw.putShort(10, 42)
+        raw.position(32)
+        raw.put("Britons\u0000Franks\u0000Saracens\u0000Mongols\u0000".toByteArray(Charsets.US_ASCII))
+
+        val compressed = rawDeflate(raw.array())
+        val summary = GenieDatLoader.parseCompressedDat(compressed)
+        assertNotNull(summary)
+        assertEquals("VER 7.4", summary!!.versionString)
+        assertEquals(42, summary.terrainCount)
+        assertTrue(summary.discoveredCivNames.contains("Britons"))
+        assertTrue(summary.discoveredCivNames.contains("Saracens"))
+        assertTrue(summary.discoveredCivNames.contains("Mongols"))
+    }
+
+    @Test
+    fun wwiseDecoderConvertsImaAdpcmAndRemuxesOpusToPlayableAudio() {
+        // 1. Synthetic IMA ADPCM WEM (format 0x0011, 1 ch, 22050 Hz, 1 block of 36 bytes)
+        val adpcmData = ByteArray(36)
+        val adpcmWem = ByteBuffer.allocate(12 + 8 + 18 + 8 + adpcmData.size).order(ByteOrder.LITTLE_ENDIAN)
+        adpcmWem.put("RIFF".toByteArray())
+        adpcmWem.putInt(adpcmWem.capacity() - 8)
+        adpcmWem.put("WAVE".toByteArray())
+        adpcmWem.put("fmt ".toByteArray())
+        adpcmWem.putInt(18)
+        adpcmWem.putShort(0x0011) // IMA ADPCM
+        adpcmWem.putShort(1) // mono
+        adpcmWem.putInt(22050)
+        adpcmWem.putInt(11025)
+        adpcmWem.putShort(36) // blockAlign
+        adpcmWem.putShort(4) // bitsPerSample
+        adpcmWem.putShort(0) // extra
+        adpcmWem.put("data".toByteArray())
+        adpcmWem.putInt(adpcmData.size)
+        adpcmWem.put(adpcmData)
+
+        val wwise = WwisePackIndex()
+        val decodedWav = wwise.decodeWemBytes(1001L, adpcmWem.array())
+        assertNotNull("Expected IMA ADPCM WEM to decode to PCM WAV", decodedWav)
+        assertEquals(DecodedAudioFormat.WAV_PCM, decodedWav!!.format)
+        assertEquals("RIFF", String(decodedWav.bytes, 0, 4))
+        assertEquals(1, ByteBuffer.wrap(decodedWav.bytes).order(ByteOrder.LITTLE_ENDIAN).getShort(20).toInt())
+
+        // 2. Synthetic Wwise Opus WEM (format 0x3041, 2 ch, 48000 Hz, 2 packets)
+        val pkt1 = byteArrayOf(0x01, 0x02, 0x03, 0x04)
+        val pkt2 = byteArrayOf(0x05, 0x06, 0x07, 0x08)
+        val opusData = ByteBuffer.allocate(2 + pkt1.size + 2 + pkt2.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(pkt1.size.toShort()); put(pkt1)
+            putShort(pkt2.size.toShort()); put(pkt2)
+        }.array()
+        val opusWem = ByteBuffer.allocate(12 + 8 + 24 + 8 + opusData.size).order(ByteOrder.LITTLE_ENDIAN)
+        opusWem.put("RIFF".toByteArray())
+        opusWem.putInt(opusWem.capacity() - 8)
+        opusWem.put("WAVE".toByteArray())
+        opusWem.put("fmt ".toByteArray())
+        opusWem.putInt(24)
+        opusWem.putShort(0x3041)
+        opusWem.putShort(2) // stereo
+        opusWem.putInt(48000)
+        opusWem.putInt(0)
+        opusWem.putShort(0)
+        opusWem.putShort(0)
+        opusWem.putShort(6)
+        opusWem.put(ByteArray(6))
+        opusWem.put("data".toByteArray())
+        opusWem.putInt(opusData.size)
+        opusWem.put(opusData)
+
+        val decodedOpus = wwise.decodeWemBytes(2002L, opusWem.array())
+        assertNotNull("Expected Wwise Opus WEM to remux to Ogg Opus", decodedOpus)
+        assertEquals(DecodedAudioFormat.OGG_OPUS, decodedOpus!!.format)
+        val oggAscii = String(decodedOpus.bytes, Charsets.ISO_8859_1)
+        assertTrue(oggAscii.startsWith("OggS"))
+        assertTrue(oggAscii.contains("OpusHead"))
+        assertTrue(oggAscii.contains("OpusTags"))
+    }
+
+    @Test
+    fun gameSimulationSupports4AgesBlacksmithMonkHealingAndSiegeDestruction() {
+        val sim = GameSimulation(seed = 1453L)
+        sim.reset(seed = 1453L, startMode = GameMode.SKIRMISH, mapBiome = MapBiome.HIGHLANDS)
+        sim.playerResources.food = 3000
+        sim.playerResources.gold = 2000
+        sim.playerResources.wood = 2000
+
+        // Advance through all 4 Classic Age of Kings ages
+        assertEquals(1, sim.playerAge)
+        assertTrue(sim.advanceAge(Faction.PLAYER))
+        assertEquals(2, sim.playerAge)
+        assertTrue(sim.advanceAge(Faction.PLAYER))
+        assertEquals(3, sim.playerAge)
+        assertTrue(sim.advanceAge(Faction.PLAYER))
+        assertEquals(4, sim.playerAge)
+        assertEquals("Idade Imperial", sim.ageNamePtBr())
+
+        // Blacksmith research upgrade
+        assertTrue(sim.researchBlacksmithUpgrade())
+        assertEquals(1, sim.playerBlacksmithLevel)
+
+        // Monk heals wounded ally
+        val wounded = Entity(id = 9001, kind = EntityKind.SWORDSMAN, faction = Faction.PLAYER, x = 12f, y = 12f, hp = 30f, maxHp = 70f)
+        val monk = Entity(id = 9002, kind = EntityKind.MONK, faction = Faction.PLAYER, x = 13.5f, y = 12f)
+        sim.entities.add(wounded)
+        sim.entities.add(monk)
+        repeat(30) { sim.step(0.05f) }
+        assertTrue("Expected Monk to heal wounded ally (hp=${wounded.hp})", wounded.hp > 30f)
+
+        // Battering Ram destroys enemy house -> spawns RubbleEffect
+        val enemyHouse = Entity(id = 9003, kind = EntityKind.HOUSE, faction = Faction.ENEMY, x = 20f, y = 20f, hp = 50f, maxHp = 350f)
+        val ram = Entity(
+            id = 9004,
+            kind = EntityKind.BATTERING_RAM,
+            faction = Faction.PLAYER,
+            x = 20.8f,
+            y = 20f,
+            orderType = UnitOrderType.ATTACK,
+            targetEntityId = 9003
+        )
+        sim.entities.add(enemyHouse)
+        sim.entities.add(ram)
+        repeat(10) { sim.step(0.05f) }
+        assertTrue("Expected destroyed enemy house to leave RubbleEffect", sim.rubbles.any { it.kind == EntityKind.HOUSE })
+
+        // Dying enemy soldier spawns CorpseEffect
+        val doomedEnemy = Entity(id = 9005, kind = EntityKind.SWORDSMAN, faction = Faction.ENEMY, x = 22f, y = 22f, hp = 5f, maxHp = 70f)
+        val knight = Entity(
+            id = 9006,
+            kind = EntityKind.CAVALRY,
+            faction = Faction.PLAYER,
+            x = 22.6f,
+            y = 22f,
+            orderType = UnitOrderType.ATTACK,
+            targetEntityId = 9005
+        )
+        sim.entities.add(doomedEnemy)
+        sim.entities.add(knight)
+        repeat(10) { sim.step(0.05f) }
+        assertTrue("Expected fallen soldier to leave CorpseEffect", sim.corpses.any { it.kind == EntityKind.SWORDSMAN })
+    }
+
+    private fun rawDeflate(input: ByteArray): ByteArray {
+        val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+        deflater.setInput(input)
+        deflater.finish()
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        while (!deflater.finished()) {
+            val n = deflater.deflate(buf)
+            if (n > 0) out.write(buf, 0, n)
+        }
+        deflater.end()
+        return out.toByteArray()
     }
 }

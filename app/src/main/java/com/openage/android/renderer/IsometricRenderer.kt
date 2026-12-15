@@ -1,14 +1,20 @@
 package com.openage.android.renderer
 
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ComposeShader
 import android.graphics.DashPathEffect
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.Rect
+import android.graphics.PorterDuff
+import android.graphics.RadialGradient
 import android.graphics.RectF
+import android.graphics.Shader
 import com.openage.android.engine.assets.GenieAssetBridge
+import com.openage.android.engine.assets.UnitAnimAction
 import com.openage.android.engine.coord.IsoConstants
 import com.openage.android.engine.coord.IsoCoords
 import com.openage.android.engine.gamestate.Entity
@@ -16,6 +22,8 @@ import com.openage.android.engine.gamestate.EntityCategory
 import com.openage.android.engine.gamestate.EntityKind
 import com.openage.android.engine.gamestate.Faction
 import com.openage.android.engine.gamestate.GameSimulation
+import com.openage.android.engine.gamestate.MapBiome
+import com.openage.android.engine.gamestate.ProjectileKind
 import com.openage.android.engine.gamestate.TerrainType
 import com.openage.android.engine.gamestate.UnitOrderType
 import kotlin.math.PI
@@ -24,8 +32,14 @@ import kotlin.math.sin
 
 /**
  * Hardware-accelerated Android Canvas isometric renderer.
- * Caches static isometric terrain into an offscreen Bitmap for smooth 60 FPS panning/zooming,
- * and uses GenieAssetBridge bitmaps automatically whenever official Steam assets are installed.
+ *
+ * Features:
+ * - Seamless world-space `BitmapShader` tiling of official AoE2:DE `.dds` terrains
+ * - Smooth 4-corner vertex-interpolated hills with directional NW sunlight / SE slope shading
+ * - Feathered organic transitions between neighboring terrain types
+ * - Multi-frame directional 4-Age `.sld` unit/fauna/building animations with composited BC4 shadows
+ * - Official `.sld` death animations (`*_deathA_x1.sld`), building rubble (`*_rubble_x1.sld`),
+ *   projectiles (`p_arrow_x1.sld`, `p_mangonel_fire_x1.sld`), damaged-building flames, and soaring hawks
  */
 class IsometricRenderer(
     private val assetBridge: GenieAssetBridge
@@ -34,8 +48,14 @@ class IsometricRenderer(
     private var cachedTerrainVersion: Int = -1
     private var terrainOriginX: Float = 0f
     private var terrainOriginY: Float = 0f
+    private var cornerElevations: FloatArray = FloatArray(0)
+    private var cornerGridStride: Int = 0
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val terrainPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val spritePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
@@ -45,8 +65,7 @@ class IsometricRenderer(
         style = Paint.Style.STROKE
         pathEffect = DashPathEffect(floatArrayOf(8f, 6f), 0f)
     }
-    private val diamondPath = Path()
-    private val srcRect = Rect()
+    private val tilePath = Path()
     private val dstRect = RectF()
 
     var dragBoxStartX: Float = 0f
@@ -66,12 +85,11 @@ class IsometricRenderer(
     }
 
     fun render(canvas: Canvas, sim: GameSimulation, width: Float, height: Float) {
-        canvas.drawColor(Color.rgb(20, 17, 13))
+        canvas.drawColor(Color.rgb(16, 14, 11))
 
         ensureTerrainCache(sim)
         val camera = sim.camera
 
-        // Draw cached terrain layer with viewport culling via matrix transform
         canvas.save()
         canvas.translate(width * 0.5f, height * 0.5f)
         canvas.scale(camera.zoom, camera.zoom)
@@ -91,7 +109,8 @@ class IsometricRenderer(
 
         // Ground order ripples
         for (r in sim.ripples) {
-            val iso = IsoCoords.worldToIso(r.x, r.y, sim.elevationAt(r.x.toInt(), r.y.toInt()))
+            val elev = smoothElevationAt(sim, r.x, r.y)
+            val iso = IsoCoords.worldToIso(r.x, r.y, elev)
             val progress = (r.age / r.maxAge).coerceIn(0f, 1f)
             val radius = (10f + progress * 24f)
             strokePaint.color = r.colorArgb
@@ -106,18 +125,26 @@ class IsometricRenderer(
             )
         }
 
-        // Depth-sorted entities (painter's algorithm by wx + wy)
+        // Destroyed building rubble (`*_rubble_x1.sld`) & fallen unit death animations (`*_deathA_x1.sld`)
+        drawRubbles(canvas, sim)
+        drawCorpses(canvas, sim)
+
+        // Depth-sorted living entities (painter's algorithm by wx + wy)
         val sortedEntities = sim.entities.sortedBy { it.x + it.y }
         for (entity in sortedEntities) {
             drawEntity(canvas, sim, entity)
         }
 
-        // Projectiles (arrows in parabolic arc)
+        // Real SLD projectiles (arrows, fire arrows, flaming mangonel boulders, trebuchet rocks)
         drawProjectiles(canvas, sim)
 
-        // Floating deposit / status text
+        // Soaring ambient hawks high overhead (`a_bird_hawk_flyA_x1.sld`)
+        drawAmbientBirds(canvas, sim)
+
+        // Floating deposit / age-up / healing status text
         for (ft in sim.floatingTexts) {
-            val iso = IsoCoords.worldToIso(ft.x, ft.y, sim.elevationAt(ft.x.toInt(), ft.y.toInt()))
+            val elev = smoothElevationAt(sim, ft.x, ft.y)
+            val iso = IsoCoords.worldToIso(ft.x, ft.y, elev)
             val progress = (ft.age / ft.maxAge).coerceIn(0f, 1f)
             textPaint.textSize = 13f
             textPaint.color = ft.colorArgb
@@ -150,82 +177,331 @@ class IsometricRenderer(
         }
     }
 
+    private fun drawRubbles(canvas: Canvas, sim: GameSimulation) {
+        for (r in sim.rubbles) {
+            val elev = smoothElevationAt(sim, r.x, r.y)
+            val iso = IsoCoords.worldToIso(r.x, r.y, elev)
+            val fade = if (r.age > r.maxAge - 4f) {
+                ((r.maxAge - r.age) / 4f).coerceIn(0f, 1f)
+            } else {
+                1f
+            }
+            val sprite = assetBridge.getRubbleSprite(r.kind, r.arch)
+            if (sprite != null) {
+                val scale = 0.54f
+                val drawW = sprite.bitmap.width * scale
+                val drawH = sprite.bitmap.height * scale
+                val hotX = sprite.hotspotX * scale
+                val hotY = sprite.hotspotY * scale
+                dstRect.set(iso.x - hotX, iso.y - hotY, iso.x - hotX + drawW, iso.y - hotY + drawH)
+                spritePaint.alpha = (fade * 255).toInt()
+                canvas.drawBitmap(sprite.bitmap, null, dstRect, spritePaint)
+                spritePaint.alpha = 255
+            }
+        }
+    }
+
+    private fun drawCorpses(canvas: Canvas, sim: GameSimulation) {
+        for (c in sim.corpses) {
+            val elev = smoothElevationAt(sim, c.x, c.y)
+            val iso = IsoCoords.worldToIso(c.x, c.y, elev)
+            val fade = if (c.age > c.maxAge - 1.5f) {
+                ((c.maxAge - c.age) / 1.5f).coerceIn(0f, 1f)
+            } else {
+                1f
+            }
+            val arch = if (c.faction == Faction.ENEMY) sim.biome.enemyArch else sim.biome.primaryArch
+            val sprite = assetBridge.getEntitySpriteFrame(
+                kind = c.kind,
+                faction = c.faction,
+                entityId = 0,
+                heroSpriteSlug = c.heroSpriteSlug,
+                action = UnitAnimAction.DEATH,
+                facingX = c.facingX,
+                facingY = c.facingY,
+                frameCursor = c.age * 7.5f,
+                isConstructed = true,
+                biome = sim.biome,
+                arch = arch,
+                age = c.ageTier
+            )
+            if (sprite != null) {
+                val scale = 0.62f
+                val drawW = sprite.bitmap.width * scale
+                val drawH = sprite.bitmap.height * scale
+                val hotX = sprite.hotspotX * scale
+                val hotY = sprite.hotspotY * scale
+                dstRect.set(iso.x - hotX, iso.y - hotY, iso.x - hotX + drawW, iso.y - hotY + drawH)
+                spritePaint.alpha = (fade * 245).toInt()
+                canvas.drawBitmap(sprite.bitmap, null, dstRect, spritePaint)
+                spritePaint.alpha = 255
+            }
+        }
+    }
+
+    private fun drawAmbientBirds(canvas: Canvas, sim: GameSimulation) {
+        for (bird in sim.ambientBirds) {
+            val elev = smoothElevationAt(sim, bird.x, bird.y)
+            val groundIso = IsoCoords.worldToIso(bird.x, bird.y, elev)
+            val skyY = groundIso.y - 115f
+
+            // Subtle hawk ground shadow
+            fillPaint.color = Color.argb(46, 12, 10, 8)
+            canvas.drawOval(
+                groundIso.x - 10f,
+                groundIso.y - 5f,
+                groundIso.x + 10f,
+                groundIso.y + 5f,
+                fillPaint
+            )
+
+            val hawk = assetBridge.getHawkFrame(bird.vx, bird.vy, bird.phase)
+            if (hawk != null) {
+                val scale = 0.56f
+                val drawW = hawk.bitmap.width * scale
+                val drawH = hawk.bitmap.height * scale
+                val hotX = hawk.hotspotX * scale
+                val hotY = hawk.hotspotY * scale
+                dstRect.set(groundIso.x - hotX, skyY - hotY, groundIso.x - hotX + drawW, skyY - hotY + drawH)
+                canvas.drawBitmap(hawk.bitmap, null, dstRect, spritePaint)
+            }
+        }
+    }
+
+    private fun smoothElevationAt(sim: GameSimulation, wx: Float, wy: Float): Float {
+        if (cornerGridStride != sim.mapSize + 1 || cornerElevations.size < cornerGridStride * cornerGridStride) {
+            return sim.elevationAt(wx.toInt(), wy.toInt())
+        }
+        val size = sim.mapSize
+        val cx = wx.coerceIn(0f, (size - 0.001f))
+        val cy = wy.coerceIn(0f, (size - 0.001f))
+        val x0 = cx.toInt()
+        val y0 = cy.toInt()
+        val fx = cx - x0
+        val fy = cy - y0
+        val h00 = cornerElevations[y0 * cornerGridStride + x0]
+        val h10 = cornerElevations[y0 * cornerGridStride + (x0 + 1)]
+        val h01 = cornerElevations[(y0 + 1) * cornerGridStride + x0]
+        val h11 = cornerElevations[(y0 + 1) * cornerGridStride + (x0 + 1)]
+        val top = h00 + (h10 - h00) * fx
+        val bot = h01 + (h11 - h01) * fx
+        return top + (bot - top) * fy
+    }
+
+    private fun buildCornerElevationGrid(sim: GameSimulation) {
+        val size = sim.mapSize
+        val stride = size + 1
+        val grid = FloatArray(stride * stride)
+
+        for (vy in 0..size) {
+            for (vx in 0..size) {
+                var sum = 0f
+                var count = 0
+                var touchesWater = false
+                for (dy in -1..0) {
+                    for (dx in -1..0) {
+                        val tx = vx + dx
+                        val ty = vy + dy
+                        if (tx in 0 until size && ty in 0 until size) {
+                            val cell = sim.tiles[ty * size + tx]
+                            if (cell.terrain == TerrainType.WATER || cell.terrain == TerrainType.SHALLOWS) {
+                                touchesWater = true
+                            }
+                            sum += cell.elevation
+                            count++
+                        }
+                    }
+                }
+                grid[vy * stride + vx] = if (touchesWater || count == 0) 0f else (sum / count)
+            }
+        }
+        cornerElevations = grid
+        cornerGridStride = stride
+    }
+
     private fun ensureTerrainCache(sim: GameSimulation) {
         if (terrainBitmap != null && cachedTerrainVersion == sim.terrainVersion) return
 
         val size = sim.mapSize
-        val halfW = IsoConstants.TILE_WIDTH * 0.5f
-        val halfH = IsoConstants.TILE_HEIGHT * 0.5f
+        buildCornerElevationGrid(sim)
+
         val bmpW = (size * IsoConstants.TILE_WIDTH + 128).toInt()
         val bmpH = (size * IsoConstants.TILE_HEIGHT + 160).toInt()
-
         terrainOriginX = bmpW * 0.5f
         terrainOriginY = 72f
 
         terrainBitmap?.recycle()
         val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.RGB_565)
         val offCanvas = Canvas(bmp)
-        offCanvas.drawColor(Color.rgb(20, 17, 13))
+        offCanvas.drawColor(Color.rgb(16, 14, 11))
 
-        for (y in 0 until size) {
-            for (x in 0 until size) {
-                val cell = sim.tiles[y * size + x]
-                val iso = IsoCoords.worldToIso(x.toFloat(), y.toFloat(), cell.elevation)
-                val cx = iso.x + terrainOriginX
-                val cy = iso.y + terrainOriginY
-
-                // Draw cliff sides if raised above neighbors
-                if (cell.elevation > 0.1f) {
-                    val cliffDrop = cell.elevation * IsoConstants.ELEVATION_STEP
-                    fillPaint.color = Color.rgb(92, 74, 54)
-                    diamondPath.reset()
-                    diamondPath.moveTo(cx - halfW, cy)
-                    diamondPath.lineTo(cx, cy + halfH)
-                    diamondPath.lineTo(cx, cy + halfH + cliffDrop)
-                    diamondPath.lineTo(cx - halfW, cy + cliffDrop)
-                    diamondPath.close()
-                    offCanvas.drawPath(diamondPath, fillPaint)
-
-                    fillPaint.color = Color.rgb(74, 58, 42)
-                    diamondPath.reset()
-                    diamondPath.moveTo(cx + halfW, cy)
-                    diamondPath.lineTo(cx, cy + halfH)
-                    diamondPath.lineTo(cx, cy + halfH + cliffDrop)
-                    diamondPath.lineTo(cx + halfW, cy + cliffDrop)
-                    diamondPath.close()
-                    offCanvas.drawPath(diamondPath, fillPaint)
-                }
-
-                // Draw top tile diamond
-                val externalTex = assetBridge.getTerrainTexture(cell.terrain)
-                diamondPath.reset()
-                diamondPath.moveTo(cx, cy - halfH)
-                diamondPath.lineTo(cx + halfW, cy)
-                diamondPath.lineTo(cx, cy + halfH)
-                diamondPath.lineTo(cx - halfW, cy)
-                diamondPath.close()
-
-                if (externalTex != null) {
-                    offCanvas.save()
-                    offCanvas.clipPath(diamondPath)
-                    srcRect.set(0, 0, externalTex.width, externalTex.height)
-                    dstRect.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH)
-                    offCanvas.drawBitmap(externalTex, srcRect, dstRect, null)
-                    offCanvas.restore()
-                } else {
-                    fillPaint.color = terrainColor(cell.terrain, cell.variant, cell.elevation)
-                    offCanvas.drawPath(diamondPath, fillPaint)
-                }
-
-                // Subtle isometric tile bevel
-                strokePaint.color = Color.argb(26, 20, 16, 10)
-                strokePaint.strokeWidth = 1f
-                offCanvas.drawPath(diamondPath, strokePaint)
+        val shaders = HashMap<TerrainType, BitmapShader>()
+        val texMatrix = Matrix().apply { setScale(0.55f, 0.55f) }
+        for (t in TerrainType.entries) {
+            val tex = assetBridge.getTerrainTexture(t, sim.biome)
+            if (tex != null) {
+                val shader = BitmapShader(tex, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+                shader.setLocalMatrix(texMatrix)
+                shaders[t] = shader
             }
         }
 
+        val stride = size + 1
+
+        fun vxToX(vx: Int, vy: Int): Float =
+            (vx - vy) * (IsoConstants.TILE_WIDTH * 0.5f) + terrainOriginX
+
+        fun vyToY(vx: Int, vy: Int): Float {
+            val h = cornerElevations[vy * stride + vx]
+            return (vx + vy) * (IsoConstants.TILE_HEIGHT * 0.5f) - h * IsoConstants.ELEVATION_STEP + terrainOriginY
+        }
+
+        val mapBorderPath = Path().apply {
+            moveTo(vxToX(0, 0), vyToY(0, 0))
+            lineTo(vxToX(size, 0), vyToY(size, 0))
+            lineTo(vxToX(size, size), vyToY(size, size))
+            lineTo(vxToX(0, size), vyToY(0, size))
+            close()
+        }
+
+        offCanvas.save()
+        offCanvas.clipPath(mapBorderPath)
+
+        val baseShader = shaders[TerrainType.GRASS]
+        if (baseShader != null) {
+            terrainPaint.shader = baseShader
+            offCanvas.drawPath(mapBorderPath, terrainPaint)
+            terrainPaint.shader = null
+        }
+
+        // Pass 1: Continuous vertex-interpolated terrain surface with seamless world-space shaders
+        for (y in 0 until size) {
+            for (x in 0 until size) {
+                val cell = sim.tiles[y * size + x]
+                val nx = vxToX(x, y)
+                val ny = vyToY(x, y)
+                val ex = vxToX(x + 1, y)
+                val ey = vyToY(x + 1, y)
+                val sx = vxToX(x + 1, y + 1)
+                val sy = vyToY(x + 1, y + 1)
+                val wx = vxToX(x, y + 1)
+                val wy = vyToY(x, y + 1)
+
+                tilePath.reset()
+                tilePath.moveTo(nx, ny)
+                tilePath.lineTo(ex, ey)
+                tilePath.lineTo(sx, sy)
+                tilePath.lineTo(wx, wy)
+                tilePath.close()
+
+                val shader = shaders[cell.terrain]
+                if (shader != null) {
+                    terrainPaint.shader = shader
+                    terrainPaint.alpha = 255
+                    offCanvas.drawPath(tilePath, terrainPaint)
+                    terrainPaint.shader = null
+                } else {
+                    fillPaint.color = terrainColor(cell.terrain, cell.variant, cell.elevation, sim.biome)
+                    offCanvas.drawPath(tilePath, fillPaint)
+                }
+            }
+        }
+
+        // Pass 2: Soft organic feathered transitions wherever neighboring tiles change terrain
+        val blendPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        val neighborOffsets = arrayOf(1 to 0, 0 to 1, -1 to 0, 0 to -1)
+        for (y in 0 until size) {
+            for (x in 0 until size) {
+                val cell = sim.tiles[y * size + x]
+                val myPriority = terrainBlendPriority(cell.terrain)
+                val cx = (vxToX(x, y) + vxToX(x + 1, y + 1)) * 0.5f
+                val cy = (vyToY(x, y) + vyToY(x + 1, y + 1)) * 0.5f
+
+                for ((dx, dy) in neighborOffsets) {
+                    val nx = x + dx
+                    val ny = y + dy
+                    if (nx !in 0 until size || ny !in 0 until size) continue
+                    val other = sim.tiles[ny * size + nx]
+                    if (other.terrain == cell.terrain) continue
+                    if (terrainBlendPriority(other.terrain) <= myPriority) continue
+
+                    val otherShader = shaders[other.terrain] ?: continue
+                    val ocx = (vxToX(nx, ny) + vxToX(nx + 1, ny + 1)) * 0.5f
+                    val ocy = (vyToY(nx, ny) + vyToY(nx + 1, ny + 1)) * 0.5f
+                    val midX = (cx + ocx) * 0.5f
+                    val midY = (cy + ocy) * 0.5f
+                    val radius = IsoConstants.TILE_WIDTH * 0.54f
+
+                    val alphaMask = RadialGradient(
+                        midX,
+                        midY,
+                        radius,
+                        intArrayOf(0xD4FFFFFF.toInt(), 0x7AFFFFFF, 0x00FFFFFF),
+                        floatArrayOf(0f, 0.52f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                    blendPaint.shader = ComposeShader(otherShader, alphaMask, PorterDuff.Mode.DST_IN)
+                    offCanvas.drawOval(
+                        midX - radius,
+                        midY - radius * 0.58f,
+                        midX + radius,
+                        midY + radius * 0.58f,
+                        blendPaint
+                    )
+                }
+            }
+        }
+        blendPaint.shader = null
+
+        // Pass 3: Directional NW sunlight & SE slope shading for sculpted AoE2 hills
+        for (y in 0 until size) {
+            for (x in 0 until size) {
+                val hN = cornerElevations[y * stride + x]
+                val hE = cornerElevations[y * stride + (x + 1)]
+                val hS = cornerElevations[(y + 1) * stride + (x + 1)]
+                val hW = cornerElevations[(y + 1) * stride + x]
+
+                val slope = (hE + hS) - (hN + hW)
+                if (slope > 0.04f || slope < -0.04f) {
+                    tilePath.reset()
+                    tilePath.moveTo(vxToX(x, y), vyToY(x, y))
+                    tilePath.lineTo(vxToX(x + 1, y), vyToY(x + 1, y))
+                    tilePath.lineTo(vxToX(x + 1, y + 1), vyToY(x + 1, y + 1))
+                    tilePath.lineTo(vxToX(x, y + 1), vyToY(x, y + 1))
+                    tilePath.close()
+
+                    if (slope > 0f) {
+                        val a = (slope * 36f).toInt().coerceIn(0, 56)
+                        fillPaint.color = Color.argb(a, 255, 246, 214)
+                    } else {
+                        val a = (-slope * 54f).toInt().coerceIn(0, 88)
+                        fillPaint.color = Color.argb(a, 16, 20, 26)
+                    }
+                    offCanvas.drawPath(tilePath, fillPaint)
+                }
+            }
+        }
+
+        offCanvas.restore()
+
+        strokePaint.color = Color.rgb(54, 42, 30)
+        strokePaint.strokeWidth = 3f
+        offCanvas.drawPath(mapBorderPath, strokePaint)
+
         terrainBitmap = bmp
         cachedTerrainVersion = sim.terrainVersion
+    }
+
+    private fun terrainBlendPriority(terrain: TerrainType): Int = when (terrain) {
+        TerrainType.WATER -> 0
+        TerrainType.SHALLOWS -> 1
+        TerrainType.SAND -> 2
+        TerrainType.DIRT -> 3
+        TerrainType.ROAD -> 4
+        TerrainType.GRASS -> 5
+        TerrainType.MEADOW -> 6
     }
 
     private fun drawWaterShimmer(canvas: Canvas, sim: GameSimulation, width: Float, height: Float) {
@@ -257,7 +533,7 @@ class IsometricRenderer(
                 val fx = ff.flowX[idx]
                 val fy = ff.flowY[idx]
                 if (fx == 0f && fy == 0f) continue
-                val elev = sim.tiles[idx].elevation
+                val elev = smoothElevationAt(sim, x + 0.5f, y + 0.5f)
                 val p0 = IsoCoords.worldToIso(x + 0.5f, y + 0.5f, elev)
                 val p1 = IsoCoords.worldToIso(x + 0.5f + fx * 0.35f, y + 0.5f + fy * 0.35f, elev)
                 canvas.drawLine(p0.x, p0.y, p1.x, p1.y, strokePaint)
@@ -266,12 +542,11 @@ class IsometricRenderer(
     }
 
     private fun drawEntity(canvas: Canvas, sim: GameSimulation, entity: Entity) {
-        val elev = sim.elevationAt(entity.x.toInt(), entity.y.toInt())
+        val elev = smoothElevationAt(sim, entity.x, entity.y)
         val iso = IsoCoords.worldToIso(entity.x, entity.y, elev)
         val cx = iso.x
         val cy = iso.y
 
-        // Selection ring
         if (entity.selected) {
             val rx = entity.kind.radius * 34f
             val ry = rx * 0.52f
@@ -279,12 +554,11 @@ class IsometricRenderer(
             strokePaint.strokeWidth = 2.4f
             canvas.drawOval(cx - rx, cy - ry, cx + rx, cy + ry, strokePaint)
 
-            // Rally line for selected production building
             if (entity.kind.category == EntityCategory.BUILDING && entity.faction == Faction.PLAYER) {
                 val rallyIso = IsoCoords.worldToIso(
                     entity.rallyX,
                     entity.rallyY,
-                    sim.elevationAt(entity.rallyX.toInt(), entity.rallyY.toInt())
+                    smoothElevationAt(sim, entity.rallyX, entity.rallyY)
                 )
                 dashedPaint.color = Color.argb(180, 235, 198, 92)
                 dashedPaint.strokeWidth = 1.8f
@@ -294,34 +568,81 @@ class IsometricRenderer(
             }
         }
 
-        // Ground shadow
-        fillPaint.color = Color.argb(72, 10, 8, 6)
-        val shadowR = entity.kind.radius * 28f
-        canvas.drawOval(cx - shadowR, cy - shadowR * 0.45f, cx + shadowR, cy + shadowR * 0.45f, fillPaint)
+        val isMoving = entity.waypoints.isNotEmpty() ||
+            entity.orderType == UnitOrderType.MOVE ||
+            (entity.orderType == UnitOrderType.RETURN_RESOURCE && entity.waypoints.isNotEmpty())
+        val action = when {
+            entity.kind.category != EntityCategory.UNIT -> UnitAnimAction.IDLE
+            entity.orderType == UnitOrderType.ATTACK && entity.waypoints.isEmpty() -> UnitAnimAction.ATTACK
+            entity.orderType == UnitOrderType.HEAL && entity.waypoints.isEmpty() -> UnitAnimAction.ATTACK
+            entity.orderType == UnitOrderType.GATHER && entity.waypoints.isEmpty() -> UnitAnimAction.GATHER
+            entity.orderType == UnitOrderType.BUILD && entity.waypoints.isEmpty() -> UnitAnimAction.BUILD
+            isMoving -> UnitAnimAction.WALK
+            else -> UnitAnimAction.IDLE
+        }
 
-        // If user has installed official AoE2:DE SLD sprites, draw them with hotspot alignment!
-        val isMoving = entity.waypoints.isNotEmpty() || entity.orderType == UnitOrderType.MOVE
-        val isAttacking = entity.orderType == UnitOrderType.ATTACK && entity.attackTimer > 0f
-        val steamSprite = assetBridge.getEntitySprite(
+        val t = sim.elapsedTime.toFloat()
+        val frameCursor = when {
+            entity.kind == EntityKind.MILL && entity.isConstructed -> t * 6.5f + entity.id
+            entity.kind == EntityKind.FISH -> t * 5.0f + entity.id
+            entity.kind == EntityKind.SHEEP || entity.kind == EntityKind.DEER || entity.kind == EntityKind.BOAR ->
+                t * 3.8f + entity.id * 1.7f
+            action == UnitAnimAction.WALK -> entity.animPhase * 1.25f + entity.id * 1.3f
+            action == UnitAnimAction.ATTACK || action == UnitAnimAction.GATHER || action == UnitAnimAction.BUILD ->
+                t * 9.5f + entity.id * 0.9f
+            else -> t * 4.2f + entity.id * 1.9f
+        }
+
+        val arch = if (entity.faction == Faction.ENEMY) sim.biome.enemyArch else sim.biome.primaryArch
+        val ageTier = if (entity.faction == Faction.ENEMY) sim.enemyAge else sim.playerAge
+        val steamSprite = assetBridge.getEntitySpriteFrame(
             kind = entity.kind,
             faction = entity.faction,
+            entityId = entity.id,
             heroSpriteSlug = entity.heroSpriteSlug,
-            isMoving = isMoving,
-            isAttacking = isAttacking
+            action = action,
+            facingX = entity.facingX,
+            facingY = entity.facingY,
+            frameCursor = frameCursor,
+            isConstructed = entity.isConstructed,
+            biome = sim.biome,
+            arch = arch,
+            age = ageTier
         )
+
+        if (steamSprite == null || !steamSprite.hasShadow) {
+            if (entity.kind != EntityKind.FISH) {
+                fillPaint.color = Color.argb(66, 10, 8, 6)
+                val shadowR = entity.kind.radius * 26f
+                canvas.drawOval(cx - shadowR, cy - shadowR * 0.44f, cx + shadowR, cy + shadowR * 0.44f, fillPaint)
+            }
+        }
+
         if (steamSprite != null) {
             val bmp = steamSprite.bitmap
             val scale = when (entity.kind.category) {
-                EntityCategory.BUILDING -> 0.56f
-                EntityCategory.RESOURCE -> 0.58f
-                EntityCategory.UNIT -> if (entity.kind == EntityKind.HERO) 0.72f else 0.62f
+                EntityCategory.BUILDING -> when (entity.kind) {
+                    EntityKind.STONE_WALL -> 0.52f
+                    EntityKind.WONDER -> 0.50f
+                    else -> 0.56f
+                }
+                EntityCategory.RESOURCE -> when (entity.kind) {
+                    EntityKind.SHEEP, EntityKind.DEER, EntityKind.BOAR -> 0.62f
+                    EntityKind.FISH -> 0.55f
+                    else -> 0.58f
+                }
+                EntityCategory.UNIT -> when (entity.kind) {
+                    EntityKind.HERO -> 0.72f
+                    EntityKind.TREBUCHET, EntityKind.MANGONEL, EntityKind.BATTERING_RAM -> 0.60f
+                    else -> 0.64f
+                }
             }
             val drawW = bmp.width * scale
             val drawH = bmp.height * scale
             val hotX = steamSprite.hotspotX * scale
             val hotY = steamSprite.hotspotY * scale
             dstRect.set(cx - hotX, cy - hotY, cx - hotX + drawW, cy - hotY + drawH)
-            canvas.drawBitmap(bmp, null, dstRect, null)
+            canvas.drawBitmap(bmp, null, dstRect, spritePaint)
         } else {
             when (entity.kind.category) {
                 EntityCategory.RESOURCE -> drawProceduralResource(canvas, entity, cx, cy)
@@ -330,7 +651,19 @@ class IsometricRenderer(
             }
         }
 
-        // Hero nameplate
+        // Low-HP burning building flames
+        if (entity.kind.category == EntityCategory.BUILDING && entity.isConstructed && entity.hp < entity.maxHp * 0.48f) {
+            val flicker = sin(t * 14f + entity.id) * 3.5f
+            fillPaint.color = Color.argb(190, 240, 108, 28)
+            canvas.drawCircle(cx - 8f, cy - 28f + flicker * 0.5f, 7f, fillPaint)
+            fillPaint.color = Color.argb(215, 255, 206, 68)
+            canvas.drawCircle(cx - 8f, cy - 31f - flicker * 0.4f, 4f, fillPaint)
+            if (entity.hp < entity.maxHp * 0.28f) {
+                fillPaint.color = Color.argb(180, 232, 84, 24)
+                canvas.drawCircle(cx + 10f, cy - 22f - flicker * 0.5f, 6.5f, fillPaint)
+            }
+        }
+
         val heroLabel = entity.customName
         if (heroLabel != null && (entity.selected || entity.kind == EntityKind.HERO)) {
             textPaint.textSize = 11f
@@ -339,14 +672,12 @@ class IsometricRenderer(
             canvas.drawText(heroLabel, cx, cy - 38f, textPaint)
         }
 
-        // Hit flash ring
         if (entity.hitFlash > 0f) {
             strokePaint.color = Color.argb((entity.hitFlash * 220).toInt(), 255, 110, 90)
             strokePaint.strokeWidth = 2.6f
             canvas.drawCircle(cx, cy - 16f, 12f, strokePaint)
         }
 
-        // Health bar when selected or damaged
         if (entity.kind.category != EntityCategory.RESOURCE && (entity.selected || entity.hp < entity.maxHp)) {
             val barW = if (entity.kind.category == EntityCategory.BUILDING) 46f else 24f
             val barY = if (entity.kind.category == EntityCategory.BUILDING) cy - 58f else cy - 30f
@@ -369,36 +700,32 @@ class IsometricRenderer(
                 canvas.drawRect(cx - 3.5f, cy - 16f, cx + 3.5f, cy + 2f, fillPaint)
                 fillPaint.color = Color.rgb(42, 92, 46)
                 canvas.drawCircle(cx, cy - 22f, 14f, fillPaint)
-                fillPaint.color = Color.rgb(58, 118, 56)
-                canvas.drawCircle(cx - 4f, cy - 26f, 10f, fillPaint)
-                fillPaint.color = Color.rgb(78, 138, 66)
-                canvas.drawCircle(cx + 3f, cy - 28f, 7f, fillPaint)
             }
             EntityKind.BERRY_BUSH -> {
                 fillPaint.color = Color.rgb(48, 104, 46)
-                canvas.drawCircle(cx - 5f, cy - 5f, 8f, fillPaint)
-                canvas.drawCircle(cx + 5f, cy - 4f, 7.5f, fillPaint)
-                canvas.drawCircle(cx, cy - 9f, 8.5f, fillPaint)
+                canvas.drawCircle(cx, cy - 5f, 8f, fillPaint)
                 fillPaint.color = Color.rgb(198, 46, 72)
-                canvas.drawCircle(cx - 4f, cy - 8f, 2f, fillPaint)
-                canvas.drawCircle(cx + 3f, cy - 6f, 2f, fillPaint)
-                canvas.drawCircle(cx, cy - 12f, 2f, fillPaint)
+                canvas.drawCircle(cx - 3f, cy - 7f, 2f, fillPaint)
+            }
+            EntityKind.SHEEP -> {
+                fillPaint.color = Color.rgb(232, 228, 214)
+                canvas.drawOval(cx - 7f, cy - 10f, cx + 7f, cy - 1f, fillPaint)
+            }
+            EntityKind.DEER, EntityKind.BOAR -> {
+                fillPaint.color = Color.rgb(138, 96, 58)
+                canvas.drawOval(cx - 8f, cy - 11f, cx + 8f, cy - 2f, fillPaint)
+            }
+            EntityKind.FISH -> {
+                fillPaint.color = Color.argb(180, 140, 224, 240)
+                canvas.drawOval(cx - 9f, cy - 4f, cx + 9f, cy + 4f, fillPaint)
             }
             EntityKind.GOLD_MINE -> {
-                fillPaint.color = Color.rgb(142, 112, 42)
+                fillPaint.color = Color.rgb(212, 174, 54)
                 canvas.drawOval(cx - 16f, cy - 13f, cx + 16f, cy + 4f, fillPaint)
-                fillPaint.color = Color.rgb(232, 192, 64)
-                canvas.drawCircle(cx - 5f, cy - 6f, 5.5f, fillPaint)
-                canvas.drawCircle(cx + 5f, cy - 4f, 4.5f, fillPaint)
-                fillPaint.color = Color.rgb(252, 232, 132)
-                canvas.drawCircle(cx - 3f, cy - 8f, 2.5f, fillPaint)
             }
             EntityKind.STONE_MINE -> {
-                fillPaint.color = Color.rgb(112, 114, 118)
+                fillPaint.color = Color.rgb(142, 146, 152)
                 canvas.drawOval(cx - 17f, cy - 13f, cx + 17f, cy + 4f, fillPaint)
-                fillPaint.color = Color.rgb(154, 158, 164)
-                canvas.drawCircle(cx - 5f, cy - 6f, 6.5f, fillPaint)
-                canvas.drawCircle(cx + 6f, cy - 5f, 5.5f, fillPaint)
             }
             else -> Unit
         }
@@ -410,125 +737,74 @@ class IsometricRenderer(
         val baseW = entity.kind.radius * 34f
         val wallH = when (entity.kind) {
             EntityKind.TOWN_CENTER -> 36f
-            EntityKind.BARRACKS -> 30f
+            EntityKind.BARRACKS, EntityKind.ARCHERY_RANGE, EntityKind.STABLE -> 30f
             EntityKind.WATCH_TOWER -> 44f
-            EntityKind.CASTLE -> 52f
+            EntityKind.CASTLE, EntityKind.WONDER -> 54f
             else -> 22f
         } * scale
 
-        // Stone/timber foundation
         fillPaint.color = Color.rgb(166, 154, 134)
         canvas.drawRect(cx - baseW * 0.72f, cy - wallH, cx + baseW * 0.72f, cy + 6f, fillPaint)
-        strokePaint.color = Color.rgb(58, 46, 36)
-        strokePaint.strokeWidth = 1.6f
-        canvas.drawRect(cx - baseW * 0.72f, cy - wallH, cx + baseW * 0.72f, cy + 6f, strokePaint)
-
-        // Roof colored by faction
         fillPaint.color = teamColor
-        diamondPath.reset()
-        diamondPath.moveTo(cx, cy - wallH - 18f * scale)
-        diamondPath.lineTo(cx + baseW * 0.84f, cy - wallH + 2f)
-        diamondPath.lineTo(cx, cy - wallH + 12f)
-        diamondPath.lineTo(cx - baseW * 0.84f, cy - wallH + 2f)
-        diamondPath.close()
-        canvas.drawPath(diamondPath, fillPaint)
-        canvas.drawPath(diamondPath, strokePaint)
-
-        // Mill rotating sails
-        if (entity.kind == EntityKind.MILL && entity.isConstructed) {
-            strokePaint.color = Color.rgb(235, 224, 200)
-            strokePaint.strokeWidth = 2.4f
-            val angle = (System.currentTimeMillis() % 6000L) / 6000f * (2f * PI.toFloat())
-            for (i in 0 until 4) {
-                val a = angle + i * (PI.toFloat() * 0.5f)
-                canvas.drawLine(
-                    cx,
-                    cy - wallH - 4f,
-                    cx + cos(a) * 18f,
-                    cy - wallH - 4f + sin(a) * 18f,
-                    strokePaint
-                )
-            }
-        }
-
-        // Construction scaffolding lines
-        if (!entity.isConstructed) {
-            strokePaint.color = Color.rgb(150, 108, 56)
-            strokePaint.strokeWidth = 2f
-            canvas.drawLine(cx - baseW * 0.65f, cy + 6f, cx + baseW * 0.65f, cy - wallH, strokePaint)
-            canvas.drawLine(cx + baseW * 0.65f, cy + 6f, cx - baseW * 0.65f, cy - wallH, strokePaint)
-        }
+        tilePath.reset()
+        tilePath.moveTo(cx, cy - wallH - 18f * scale)
+        tilePath.lineTo(cx + baseW * 0.84f, cy - wallH + 2f)
+        tilePath.lineTo(cx, cy - wallH + 12f)
+        tilePath.lineTo(cx - baseW * 0.84f, cy - wallH + 2f)
+        tilePath.close()
+        canvas.drawPath(tilePath, fillPaint)
     }
 
     private fun drawProceduralUnit(canvas: Canvas, entity: Entity, cx: Float, cy: Float) {
         val teamColor = factionColor(entity.faction)
         val bob = sin(entity.animPhase) * 2.2f
-
-        if (entity.kind == EntityKind.CAVALRY) {
-            // Mount body
-            fillPaint.color = Color.rgb(122, 82, 48)
-            canvas.drawOval(cx - 11f, cy - 12f + bob, cx + 11f, cy + 1f + bob, fillPaint)
-            // Rider tunic
-            fillPaint.color = teamColor
-            canvas.drawCircle(cx, cy - 16f + bob, 5.5f, fillPaint)
-            fillPaint.color = Color.rgb(236, 204, 174)
-            canvas.drawCircle(cx, cy - 22f + bob, 3.8f, fillPaint)
-            return
-        }
-
-        // Humanoid body
         fillPaint.color = teamColor
         canvas.drawRoundRect(cx - 5.5f, cy - 16f + bob, cx + 5.5f, cy - 2f + bob, 3f, 3f, fillPaint)
-
-        // Head
         fillPaint.color = Color.rgb(236, 204, 174)
         canvas.drawCircle(cx, cy - 19.5f + bob, 4f, fillPaint)
-
-        // Role gear (sword/shield, bow, or resource bundle)
-        when (entity.kind) {
-            EntityKind.SWORDSMAN -> {
-                strokePaint.color = Color.rgb(218, 224, 232)
-                strokePaint.strokeWidth = 2.2f
-                canvas.drawLine(cx + 5f, cy - 10f + bob, cx + 12f, cy - 20f + bob, strokePaint)
-                fillPaint.color = Color.rgb(176, 152, 92)
-                canvas.drawCircle(cx - 6f, cy - 10f + bob, 3.6f, fillPaint)
-            }
-            EntityKind.ARCHER -> {
-                strokePaint.color = Color.rgb(146, 98, 48)
-                strokePaint.strokeWidth = 2f
-                canvas.drawArc(cx + 2f, cy - 18f + bob, cx + 12f, cy - 4f + bob, -75f, 150f, false, strokePaint)
-            }
-            EntityKind.HERO -> {
-                // Golden aura ring + greatsword
-                strokePaint.color = Color.rgb(245, 206, 86)
-                strokePaint.strokeWidth = 2.4f
-                canvas.drawCircle(cx, cy - 11f + bob, 9.5f, strokePaint)
-                strokePaint.color = Color.rgb(236, 240, 248)
-                strokePaint.strokeWidth = 2.6f
-                canvas.drawLine(cx + 6f, cy - 10f + bob, cx + 15f, cy - 24f + bob, strokePaint)
-            }
-            EntityKind.VILLAGER -> {
-                if (entity.carryAmount > 0) {
-                    fillPaint.color = Color.rgb(228, 192, 82)
-                    canvas.drawCircle(cx + 5f, cy - 11f + bob, 3.2f, fillPaint)
-                }
-            }
-            else -> Unit
-        }
     }
 
     private fun drawProjectiles(canvas: Canvas, sim: GameSimulation) {
-        strokePaint.color = Color.rgb(245, 228, 168)
-        strokePaint.strokeWidth = 2.2f
+        val t = sim.elapsedTime.toFloat()
         for (p in sim.projectiles) {
-            val arcHeight = sin(p.progress.coerceIn(0f, 1f) * PI.toFloat()) * 24f
-            val iso = IsoCoords.worldToIso(p.x, p.y, sim.elevationAt(p.x.toInt(), p.y.toInt()))
-            val prevIso = IsoCoords.worldToIso(
-                p.startX + (p.targetX - p.startX) * (p.progress - 0.12f).coerceAtLeast(0f),
-                p.startY + (p.targetY - p.startY) * (p.progress - 0.12f).coerceAtLeast(0f),
-                sim.elevationAt(p.x.toInt(), p.y.toInt())
-            )
-            canvas.drawLine(prevIso.x, prevIso.y - arcHeight, iso.x, iso.y - arcHeight, strokePaint)
+            val peakHeight = when (p.kind) {
+                ProjectileKind.TREBUCHET_ROCK -> 72f
+                ProjectileKind.BOULDER -> 48f
+                else -> 24f
+            }
+            val arcHeight = sin(p.progress.coerceIn(0f, 1f) * PI.toFloat()) * peakHeight
+            val elev = smoothElevationAt(sim, p.x, p.y)
+            val iso = IsoCoords.worldToIso(p.x, p.y, elev)
+            val dx = p.targetX - p.startX
+            val dy = p.targetY - p.startY
+
+            val sprite = assetBridge.getProjectileSprite(p.kind, dx, dy, t * 12f + p.id)
+            if (sprite != null) {
+                val scale = if (p.kind == ProjectileKind.BOULDER || p.kind == ProjectileKind.TREBUCHET_ROCK) 0.72f else 0.58f
+                val drawW = sprite.bitmap.width * scale
+                val drawH = sprite.bitmap.height * scale
+                val hotX = sprite.hotspotX * scale
+                val hotY = sprite.hotspotY * scale
+                dstRect.set(
+                    iso.x - hotX,
+                    iso.y - arcHeight - hotY,
+                    iso.x - hotX + drawW,
+                    iso.y - arcHeight - hotY + drawH
+                )
+                canvas.drawBitmap(sprite.bitmap, null, dstRect, spritePaint)
+            } else {
+                val prevX = p.startX + dx * (p.progress - 0.12f).coerceAtLeast(0f)
+                val prevY = p.startY + dy * (p.progress - 0.12f).coerceAtLeast(0f)
+                val prevIso = IsoCoords.worldToIso(prevX, prevY, smoothElevationAt(sim, prevX, prevY))
+                if (p.kind == ProjectileKind.BOULDER || p.kind == ProjectileKind.TREBUCHET_ROCK) {
+                    fillPaint.color = Color.rgb(255, 146, 44)
+                    canvas.drawCircle(iso.x, iso.y - arcHeight, 5.5f, fillPaint)
+                } else {
+                    strokePaint.color = if (p.kind == ProjectileKind.FIRE_ARROW) Color.rgb(255, 178, 66) else Color.rgb(245, 228, 168)
+                    strokePaint.strokeWidth = 2.2f
+                    canvas.drawLine(prevIso.x, prevIso.y - arcHeight, iso.x, iso.y - arcHeight, strokePaint)
+                }
+            }
         }
     }
 
@@ -540,7 +816,7 @@ class IsometricRenderer(
         wy: Float,
         valid: Boolean
     ) {
-        val iso = IsoCoords.worldToIso(wx, wy, sim.elevationAt(wx.toInt(), wy.toInt()))
+        val iso = IsoCoords.worldToIso(wx, wy, smoothElevationAt(sim, wx, wy))
         val r = kind.radius * 32f
         fillPaint.color = if (valid) Color.argb(95, 96, 214, 118) else Color.argb(95, 222, 74, 62)
         strokePaint.color = if (valid) Color.rgb(122, 240, 140) else Color.rgb(244, 96, 84)
@@ -550,7 +826,7 @@ class IsometricRenderer(
 
         textPaint.textSize = 13f
         textPaint.color = Color.WHITE
-        canvas.drawText("Tap map to place ${kind.displayName}", iso.x, iso.y - 26f, textPaint)
+        canvas.drawText("Toque no mapa para construir ${kind.displayName}", iso.x, iso.y - 26f, textPaint)
     }
 
     private fun factionColor(faction: Faction): Int = when (faction) {
@@ -559,14 +835,25 @@ class IsometricRenderer(
         Faction.NEUTRAL -> Color.rgb(142, 134, 116)
     }
 
-    private fun terrainColor(terrain: TerrainType, variant: Int, elevation: Float): Int {
+    private fun terrainColor(terrain: TerrainType, variant: Int, elevation: Float, biome: MapBiome): Int {
         val shade = (elevation * 9f).toInt() + (variant - 1) * 4
+        if (biome == MapBiome.DESERT_OASIS) {
+            return when (terrain) {
+                TerrainType.GRASS -> clampRgb(186 + shade, 158 + shade, 108 + shade)
+                TerrainType.MEADOW -> clampRgb(174 + shade, 144 + shade, 96 + shade)
+                TerrainType.DIRT -> clampRgb(152 + shade, 122 + shade, 82 + shade)
+                TerrainType.ROAD -> clampRgb(166 + shade, 146 + shade, 112 + shade)
+                TerrainType.SAND -> clampRgb(206 + shade, 182 + shade, 128 + shade)
+                TerrainType.SHALLOWS -> clampRgb(72, 142, 148)
+                TerrainType.WATER -> clampRgb(34, 98, 132)
+            }
+        }
         return when (terrain) {
             TerrainType.GRASS -> clampRgb(84 + shade, 124 + shade, 64 + shade)
             TerrainType.MEADOW -> clampRgb(102 + shade, 136 + shade, 68 + shade)
-            TerrainType.DIRT -> clampRgb(132 + shade, 108 + shade, 76 + shade)
-            TerrainType.ROAD -> clampRgb(152 + shade, 136 + shade, 104 + shade)
-            TerrainType.SAND -> clampRgb(184 + shade, 162 + shade, 114 + shade)
+            TerrainType.DIRT -> clampRgb(118 + shade, 104 + shade, 72 + shade)
+            TerrainType.ROAD -> clampRgb(146 + shade, 132 + shade, 104 + shade)
+            TerrainType.SAND -> clampRgb(178 + shade, 158 + shade, 114 + shade)
             TerrainType.SHALLOWS -> clampRgb(72, 134, 146)
             TerrainType.WATER -> clampRgb(38 + variant * 2, 86 + variant * 3, 128 + variant * 3)
         }
