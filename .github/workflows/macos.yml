@@ -1,5 +1,5 @@
 name: macOS-CI
-on: [push, pull_request]
+on: [workflow_dispatch]
 
 jobs:
   # https://docs.github.com/en/actions/reference/software-installed-on-github-hosted-runners

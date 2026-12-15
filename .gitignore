@@ -84,3 +84,13 @@ perf.data*
 # copyrighted assets
 /assets/converted/
 /assets/terrain/
+
+# Android / Gradle
+/.gradle/
+/app/build/
+/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+

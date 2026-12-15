@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Medieval crown emblem inspired by openage -->
+    <path
+        android:fillColor="#D4A64A"
+        android:pathData="M24,70L20,38L38,52L54,30L70,52L88,38L84,70Z" />
+    <path
+        android:fillColor="#F0CB78"
+        android:pathData="M24,70L84,70L82,78L26,78Z" />
+    <path
+        android:fillColor="#B33B2E"
+        android:pathData="M50,58L54,52L58,58L54,64Z" />
+</vector>

@@ -1,5 +1,5 @@
 {
   "name": "openage",
-  "description": "Browser-playable isometric real-time strategy engine inspired by openage and the Genie Engine, featuring flow-field pathfinding, resource gathering, base building, combat, and a live map editor.",
+  "description": "Native Android (Kotlin + Jetpack Compose) isometric real-time strategy engine ported from openage, with flow-field pathfinding, Genie-inspired economy/combat, scenario editor, and runtime Steam-extracted asset pipeline.",
   "requestFramePermissions": []
 }
