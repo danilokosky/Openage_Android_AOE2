@@ -28,6 +28,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
@@ -35,26 +37,22 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PersonSearch
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Terrain
-import androidx.compose.material.icons.filled.VolumeOff
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -69,12 +67,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.openage.android.audio.SoundManager
+import com.openage.android.engine.assets.AssetDownloadService
 import com.openage.android.engine.assets.AssetInstallState
 import com.openage.android.engine.assets.AssetRepository
 import com.openage.android.engine.assets.CampaignCatalog
@@ -95,6 +95,12 @@ import com.openage.android.renderer.IsometricRenderer
 import com.openage.android.renderer.MinimapRenderer
 import kotlinx.coroutines.launch
 
+private enum class MenuContext {
+    MAIN,
+    CAMPAIGNS,
+    SKIRMISH_SETUP
+}
+
 @Composable
 fun OpenageRootScreen(
     simulation: GameSimulation,
@@ -105,9 +111,10 @@ fun OpenageRootScreen(
     soundManager: SoundManager,
     onSurfaceCreated: (GameSurfaceView) -> Unit
 ) {
+    val context = LocalContext.current
     var hudTick by remember { mutableIntStateOf(0) }
     var showAssetDialog by remember { mutableStateOf(false) }
-    var showCampaignScreen by remember { mutableStateOf(false) }
+    var menuContext by remember { mutableStateOf(MenuContext.MAIN) }
     var activeCutscene by remember { mutableStateOf<CutsceneRequest?>(null) }
     var boxSelectActive by remember { mutableStateOf(false) }
     var muted by remember { mutableStateOf(soundManager.muted) }
@@ -117,9 +124,6 @@ fun OpenageRootScreen(
     val assetState by assetRepository.state.collectAsState()
     val scope = rememberCoroutineScope()
 
-    val tick = hudTick
-    val status = simulation.status
-
     fun refreshAssetsAndRenderer() {
         assetBridge.invalidate()
         assetBridge.reloadMetadata()
@@ -128,6 +132,40 @@ fun OpenageRootScreen(
         assetRevision++
         hudTick++
     }
+
+    // Automatically hydrate official assets, localization, and renderer when background download completes
+    LaunchedEffect(assetState) {
+        if (assetState is AssetInstallState.Ready) {
+            refreshAssetsAndRenderer()
+        }
+    }
+
+    // MANDATORY GATE: Do NOT enter generic menus or procedural gameplay before official assets are installed!
+    if (assetState !is AssetInstallState.Ready) {
+        OfficialAssetsRequiredScreen(
+            assetState = assetState,
+            onStartBackgroundDownload = { url, sha ->
+                AssetDownloadService.startDownload(context, url, sha)
+            },
+            onCancelDownload = {
+                AssetDownloadService.cancelDownload(context)
+            },
+            onRescan = {
+                scope.launch {
+                    assetRepository.scanInstalledAssets()
+                }
+            },
+            onClearAssets = {
+                scope.launch {
+                    assetRepository.clearInstalledAssets()
+                }
+            }
+        )
+        return
+    }
+
+    val tick = hudTick
+    val status = simulation.status
 
     fun launchMissionWithOptionalIntro(campaign: ClassicCampaign, mission: CampaignMissionSpec, playIntro: Boolean) {
         val slides = CampaignCatalog.findSlideshowFrames(
@@ -142,7 +180,7 @@ fun OpenageRootScreen(
             .let { assetBridge.resolveFile(it) }
 
         if (playIntro) {
-            showCampaignScreen = false
+            menuContext = MenuContext.MAIN
             activeCutscene = CutsceneRequest(
                 title = "${campaign.titlePtBr} — ${mission.titlePtBr}",
                 subtitle = mission.subtitlePtBr,
@@ -158,7 +196,7 @@ fun OpenageRootScreen(
                 }
             )
         } else {
-            showCampaignScreen = false
+            menuContext = MenuContext.MAIN
             simulation.startCampaignMission(mission)
             renderer.invalidateTerrainCache()
             hudTick++
@@ -170,7 +208,7 @@ fun OpenageRootScreen(
             .fillMaxSize()
             .background(OpenagePalette.DeepSlate)
     ) {
-        // Live native isometric game canvas
+        // Live native isometric game canvas (renders real extracted .sld sprites & .dds terrains)
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -191,53 +229,71 @@ fun OpenageRootScreen(
 
         when (status) {
             GameStatus.TITLE -> {
-                if (showCampaignScreen) {
-                    CampaignSelectOverlay(
-                        assetBridge = assetBridge,
-                        assetRevision = assetRevision,
-                        onBack = { showCampaignScreen = false },
-                        onPlayMission = { campaign, mission, withIntro ->
-                            launchMissionWithOptionalIntro(campaign, mission, withIntro)
-                        }
-                    )
-                } else {
-                    TitleScreenOverlay(
-                        assetState = assetState,
-                        assetBridge = assetBridge,
-                        assetRevision = assetRevision,
-                        onOpenCampaigns = { showCampaignScreen = true },
-                        onStartSkirmish = {
-                            simulation.reset(seed = 1453L, startMode = GameMode.SKIRMISH)
-                            renderer.invalidateTerrainCache()
-                            hudTick++
-                        },
-                        onStartEditor = {
-                            simulation.reset(seed = 1453L, startMode = GameMode.EDITOR)
-                            renderer.invalidateTerrainCache()
-                            hudTick++
-                        },
-                        onWatchIntro = {
-                            val introVideo = assetBridge.resolveFile("resources/_common/movies/aoeiide_titlevideo.wmv")
-                            val fallbackSlides = listOf(
-                                "widgetui/textures/backgrounds/mainmenu_bg.dds",
-                                "widgetui/textures/campaign/cam1/wallace_background.dds",
-                                "widgetui/textures/campaign/cam2/joan_background.dds",
-                                "widgetui/textures/campaign/cam3/saladin_background.dds",
-                                "widgetui/textures/campaign/cam4/genghis_khan_background.dds",
-                                "widgetui/textures/campaign/cam5/barbarossa_background.dds"
-                            )
-                            activeCutscene = CutsceneRequest(
-                                title = "Age of Empires II: Era dos Reis",
-                                subtitle = "Introdução Clássica • openage Android",
-                                narrationText = "Cinco campanhas lendárias da Idade Média aguardam seu comando: William Wallace, Joana d'Arc, Saladino, Genghis Khan e Frederico Barbarossa.",
-                                videoFile = introVideo,
-                                slideRelativePaths = fallbackSlides,
-                                primaryActionLabel = "Voltar ao Menu",
-                                onFinished = { activeCutscene = null }
-                            )
-                        },
-                        onOpenAssets = { showAssetDialog = true }
-                    )
+                when (menuContext) {
+                    MenuContext.MAIN -> {
+                        AuthenticMainMenuOverlay(
+                            assetState = assetState as AssetInstallState.Ready,
+                            assetBridge = assetBridge,
+                            assetRevision = assetRevision,
+                            onOpenCampaigns = { menuContext = MenuContext.CAMPAIGNS },
+                            onOpenSkirmish = { menuContext = MenuContext.SKIRMISH_SETUP },
+                            onStartEditor = {
+                                simulation.reset(seed = 1453L, startMode = GameMode.EDITOR)
+                                renderer.invalidateTerrainCache()
+                                hudTick++
+                            },
+                            onWatchIntro = {
+                                val introVideo = assetBridge.resolveFile("resources/_common/movies/aoeiide_titlevideo.wmv")
+                                val fallbackSlides = listOf(
+                                    "widgetui/textures/backgrounds/mainmenu_bg.dds",
+                                    "widgetui/textures/campaign/cam1/wallace_background.dds",
+                                    "widgetui/textures/campaign/cam2/joan_background.dds",
+                                    "widgetui/textures/campaign/cam3/saladin_background.dds",
+                                    "widgetui/textures/campaign/cam4/genghis_khan_background.dds",
+                                    "widgetui/textures/campaign/cam5/barbarossa_background.dds"
+                                )
+                                activeCutscene = CutsceneRequest(
+                                    title = "Age of Empires II: Definitive Edition",
+                                    subtitle = "Introdução Oficial",
+                                    narrationText = "Era dos Reis — William Wallace, Joana d'Arc, Saladino, Genghis Khan e Barbarossa.",
+                                    videoFile = introVideo,
+                                    slideRelativePaths = fallbackSlides,
+                                    primaryActionLabel = "Voltar ao Menu",
+                                    onFinished = { activeCutscene = null }
+                                )
+                            },
+                            onOpenAssets = { showAssetDialog = true }
+                        )
+                    }
+
+                    MenuContext.CAMPAIGNS -> {
+                        AuthenticCampaignOverlay(
+                            assetBridge = assetBridge,
+                            assetRevision = assetRevision,
+                            onBack = { menuContext = MenuContext.MAIN },
+                            onPlayMission = { campaign, mission, withIntro ->
+                                launchMissionWithOptionalIntro(campaign, mission, withIntro)
+                            }
+                        )
+                    }
+
+                    MenuContext.SKIRMISH_SETUP -> {
+                        SkirmishSetupOverlay(
+                            assetBridge = assetBridge,
+                            assetRevision = assetRevision,
+                            onBack = { menuContext = MenuContext.MAIN },
+                            onLaunchSkirmish = { config ->
+                                menuContext = MenuContext.MAIN
+                                simulation.reset(seed = config.mapSeed, startMode = GameMode.SKIRMISH)
+                                simulation.playerResources.wood *= config.startingResourcesMultiplier
+                                simulation.playerResources.food *= config.startingResourcesMultiplier
+                                simulation.playerResources.gold *= config.startingResourcesMultiplier
+                                simulation.playerResources.stone *= config.startingResourcesMultiplier
+                                renderer.invalidateTerrainCache()
+                                hudTick++
+                            }
+                        )
+                    }
                 }
             }
 
@@ -250,7 +306,6 @@ fun OpenageRootScreen(
                         tick = tick,
                         boxSelectActive = boxSelectActive,
                         muted = muted,
-                        assetReady = assetState is AssetInstallState.Ready,
                         onIdleVillager = {
                             simulation.selectIdleVillager()
                             hudTick++
@@ -279,6 +334,7 @@ fun OpenageRootScreen(
                         onOpenAssets = { showAssetDialog = true },
                         onReturnToMenu = {
                             simulation.status = GameStatus.TITLE
+                            menuContext = MenuContext.MAIN
                             hudTick++
                         }
                     )
@@ -286,8 +342,8 @@ fun OpenageRootScreen(
                     val activeMission = simulation.activeMission
                     if (simulation.mode == GameMode.CAMPAIGN && activeMission != null) {
                         Surface(
-                            color = OpenagePalette.TimberPanel.copy(alpha = 0.88f),
-                            border = BorderStroke(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.55f)),
+                            color = OpenagePalette.TimberPanel.copy(alpha = 0.90f),
+                            border = BorderStroke(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.6f)),
                             shape = RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp),
                             modifier = Modifier
                                 .align(Alignment.CenterHorizontally)
@@ -334,6 +390,8 @@ fun OpenageRootScreen(
                     victory = status == GameStatus.VICTORY,
                     elapsedSec = simulation.elapsedTime.toInt(),
                     missionTitle = mission?.titlePtBr,
+                    assetBridge = assetBridge,
+                    assetRevision = assetRevision,
                     onPlayAgain = {
                         if (mission != null) {
                             simulation.startCampaignMission(mission)
@@ -344,6 +402,7 @@ fun OpenageRootScreen(
                     },
                     onBackToTitle = {
                         simulation.status = GameStatus.TITLE
+                        menuContext = MenuContext.MAIN
                         hudTick++
                     }
                 )
@@ -359,27 +418,22 @@ fun OpenageRootScreen(
         }
 
         if (showAssetDialog) {
-            SteamAssetManagerDialog(
-                assetState = assetState,
-                onDownloadPack = { url, sha256 ->
-                    scope.launch {
-                        assetRepository.downloadAndExtractZip(
-                            url = url,
-                            expectedSha256 = sha256.ifBlank { null }
-                        )
-                        refreshAssetsAndRenderer()
-                    }
-                },
-                onRescan = {
-                    scope.launch {
-                        assetRepository.scanInstalledAssets()
-                        refreshAssetsAndRenderer()
-                    }
+            InstalledPackInfoDialog(
+                assetState = assetState as AssetInstallState.Ready,
+                onReinstall = {
+                    showAssetDialog = false
+                    AssetDownloadService.startDownload(
+                        context,
+                        ClassicPackDefaults.SHARE_URL,
+                        ClassicPackDefaults.EXPECTED_SHA256
+                    )
                 },
                 onClearAssets = {
+                    showAssetDialog = false
                     scope.launch {
                         assetRepository.clearInstalledAssets()
-                        refreshAssetsAndRenderer()
+                        assetBridge.invalidate()
+                        renderer.invalidateTerrainCache()
                     }
                 },
                 onDismiss = { showAssetDialog = false }
@@ -389,33 +443,37 @@ fun OpenageRootScreen(
 }
 
 @Composable
-private fun TitleScreenOverlay(
-    assetState: AssetInstallState,
+private fun AuthenticMainMenuOverlay(
+    assetState: AssetInstallState.Ready,
     assetBridge: GenieAssetBridge,
     assetRevision: Int,
     onOpenCampaigns: () -> Unit,
-    onStartSkirmish: () -> Unit,
+    onOpenSkirmish: () -> Unit,
     onStartEditor: () -> Unit,
     onWatchIntro: () -> Unit,
     onOpenAssets: () -> Unit
 ) {
-    val bgBitmap = remember(assetRevision, assetState) {
+    val bgBitmap = remember(assetRevision) {
         assetBridge.getUiBitmap("widgetui/textures/backgrounds/mainmenu_bg.dds", maxDimension = 1280)
     }
-    val titleLogo = remember(assetRevision, assetState) {
+    val titleLogo = remember(assetRevision) {
         assetBridge.getUiBitmap("widgetui/textures/menu/icons/title.png", maxDimension = 640)
     }
+    val btnBig = remember(assetRevision) {
+        assetBridge.getUiBitmap("widgetui/textures/menu/buttons/button_big_normal.png", maxDimension = 512)
+    }
+    val btnBrown = remember(assetRevision) {
+        assetBridge.getUiBitmap("widgetui/textures/menu/buttons/button_brown_4k_normal.png", maxDimension = 512)
+    }
+    val btnRed = remember(assetRevision) {
+        assetBridge.getUiBitmap("widgetui/textures/menu/buttons/button_red_4k_normal.png", maxDimension = 512)
+    }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xBB14110D)),
-        contentAlignment = Alignment.Center
-    ) {
+    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0E0B08))) {
         if (bgBitmap != null) {
             Image(
                 bitmap = bgBitmap.asImageBitmap(),
-                contentDescription = "Main Menu Background",
+                contentDescription = "Age of Empires II Main Menu",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
@@ -423,24 +481,25 @@ private fun TitleScreenOverlay(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color(0x99120D09), Color(0xBB120D09), Color(0xDD0D0906))
+                        Brush.horizontalGradient(
+                            colors = listOf(Color(0xCC0D0906), Color(0x550D0906), Color(0x220D0906))
                         )
                     )
             )
         }
 
-        Surface(
-            color = OpenagePalette.TimberPanel.copy(alpha = 0.94f),
-            shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.5.dp, OpenagePalette.BrassBorder),
-            modifier = Modifier.width(500.dp)
+        // Authentic left-aligned AoE2:DE navigation stack + centered official title crest
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 28.dp, vertical = 18.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Column(
                 modifier = Modifier
-                    .padding(20.dp)
+                    .width(270.dp)
                     .verticalScroll(rememberScrollState()),
-                horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (titleLogo != null) {
@@ -449,160 +508,124 @@ private fun TitleScreenOverlay(
                         contentDescription = "Age of Empires II",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
-                            .height(66.dp)
                             .fillMaxWidth()
-                    )
-                } else {
-                    Text(
-                        text = "OPENAGE ANDROID • AOE2",
-                        color = OpenagePalette.BrassHighlight,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 1.8.sp
+                            .height(74.dp)
                     )
                 }
-                Text(
-                    text = "Age of Kings Clássico • Engine Nativa Kotlin (SLD + DDS + Campanhas)",
-                    color = OpenagePalette.MutedStone,
-                    fontSize = 12.sp
+
+                AoE2TexturedButton(
+                    text = "CAMPANHAS",
+                    textureBitmap = btnBig,
+                    height = 48.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onOpenCampaigns
                 )
-
-                val statusLabel = when (assetState) {
-                    is AssetInstallState.Ready ->
-                        "Assets Oficiais Ativos (${assetState.spriteCount} SLD • ${assetState.terrainCount} Terrenos • ${assetState.uiTextureCount} UI)"
-                    is AssetInstallState.Downloading ->
-                        "Baixando Pacote Clássico (${formatMb(assetState.bytesDownloaded)})..."
-                    is AssetInstallState.Extracting ->
-                        "Extraindo pacote (${if (assetState.progress >= 0f) "${(assetState.progress * 100).toInt()}%" else "..."})"
-                    is AssetInstallState.Verifying ->
-                        "Verificando integridade SHA-256..."
-                    is AssetInstallState.Checking ->
-                        "Verificando assets locais..."
-                    else ->
-                        "Modo Procedural Ativo • Toque aqui para baixar o Pacote Clássico (.zip)"
-                }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(OpenagePalette.TimberCard)
-                        .border(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
-                        .clickable(onClick = onOpenAssets)
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.CloudDownload,
-                            contentDescription = "Assets",
-                            tint = if (assetState is AssetInstallState.Ready) {
-                                OpenagePalette.EmeraldReady
-                            } else {
-                                OpenagePalette.BrassHighlight
-                            },
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = statusLabel,
-                            color = OpenagePalette.ParchmentText,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                Row(
+                AoE2TexturedButton(
+                    text = "PARTIDA PADRÃO",
+                    textureBitmap = btnBig,
+                    height = 48.dp,
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Button(
-                        onClick = onOpenCampaigns,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = OpenagePalette.BrassBorder,
-                            contentColor = OpenagePalette.DeepSlate
-                        )
-                    ) {
-                        Icon(Icons.Filled.Flag, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Campanhas Clássicas", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    }
-
-                    Button(
-                        onClick = onStartSkirmish,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = OpenagePalette.TimberCard,
-                            contentColor = OpenagePalette.ParchmentText
-                        ),
-                        border = BorderStroke(1.dp, OpenagePalette.BrassBorder)
-                    ) {
-                        Text("Partida Rápida", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    }
-                }
-
-                Row(
+                    onClick = onOpenSkirmish
+                )
+                AoE2TexturedButton(
+                    text = "EDITOR DE CENÁRIOS",
+                    textureBitmap = btnBrown,
+                    height = 42.dp,
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = onStartEditor,
-                        modifier = Modifier.weight(1f),
-                        border = BorderStroke(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.7f))
-                    ) {
-                        Text("Editor de Cenários", color = OpenagePalette.ParchmentText, fontSize = 12.sp)
-                    }
+                    onClick = onStartEditor
+                )
+                AoE2TexturedButton(
+                    text = "ASSISTIR INTRODUÇÃO",
+                    textureBitmap = btnBrown,
+                    height = 42.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onWatchIntro
+                )
+                AoE2TexturedButton(
+                    text = "PACOTE OFICIAL (${assetState.spriteCount} SLD)",
+                    textureBitmap = btnRed,
+                    height = 38.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onOpenAssets
+                )
+            }
 
-                    OutlinedButton(
-                        onClick = onWatchIntro,
-                        modifier = Modifier.weight(1f),
-                        border = BorderStroke(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.7f))
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Movie,
-                            contentDescription = null,
-                            tint = OpenagePalette.BrassHighlight,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Assistir Intro", color = OpenagePalette.BrassHighlight, fontSize = 12.sp)
-                    }
-                }
+            // Right subtle edition stamp showing verified installed official pack
+            Column(
+                modifier = Modifier.align(Alignment.Bottom),
+                horizontalAlignment = Alignment.End
+            ) {
+                Text(
+                    text = "Age of Kings Clássico",
+                    color = OpenagePalette.BrassHighlight,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "${assetState.spriteCount} Sprites SLD • ${assetState.terrainCount} Terrenos DDS • ${assetState.audioCount} Áudio Wwise",
+                    color = OpenagePalette.ParchmentText.copy(alpha = 0.85f),
+                    fontSize = 10.sp
+                )
             }
         }
     }
 }
 
 @Composable
-private fun CampaignSelectOverlay(
+private fun AuthenticCampaignOverlay(
     assetBridge: GenieAssetBridge,
     assetRevision: Int,
     onBack: () -> Unit,
     onPlayMission: (ClassicCampaign, CampaignMissionSpec, Boolean) -> Unit
 ) {
-    val campaigns = CampaignCatalog.classicCampaigns
+    val installedCampaigns = remember(assetRevision) {
+        CampaignCatalog.loadInstalledCampaigns(assetBridge.assetsRootDir)
+    }
+
     var selectedCampaignIdx by remember { mutableIntStateOf(0) }
     var selectedMissionIdx by remember { mutableIntStateOf(0) }
 
-    val campaign = campaigns[selectedCampaignIdx]
+    val overviewBg = remember(assetRevision) {
+        assetBridge.getUiBitmap("widgetui/textures/campaign/campaign_selection/cam_overview_bg.dds", 1280)
+    }
+    val panelBmp = remember(assetRevision) {
+        assetBridge.getUiBitmap("widgetui/textures/backgrounds/popup_menu_bg_large.png", 1024)
+    }
+    val btnBig = remember(assetRevision) {
+        assetBridge.getUiBitmap("widgetui/textures/menu/buttons/button_big_normal.png", 512)
+    }
+    val btnBrown = remember(assetRevision) {
+        assetBridge.getUiBitmap("widgetui/textures/menu/buttons/button_brown_4k_normal.png", 512)
+    }
+
+    if (installedCampaigns.isEmpty()) {
+        Box(
+            modifier = Modifier.fillMaxSize().background(Color(0xFF100C08)),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Nenhuma campanha oficial encontrada em resources/_common/campaign/.",
+                    color = OpenagePalette.ParchmentText,
+                    fontSize = 14.sp
+                )
+                AoE2TexturedButton(text = "Voltar", textureBitmap = btnBrown, modifier = Modifier.width(160.dp), onClick = onBack)
+            }
+        }
+        return
+    }
+
+    val campaign = installedCampaigns[selectedCampaignIdx.coerceIn(0, installedCampaigns.lastIndex)]
     val mission = campaign.missions[selectedMissionIdx.coerceIn(0, campaign.missions.lastIndex)]
 
     val campaignBg = remember(campaign.id, assetRevision) {
-        assetBridge.getUiBitmap(campaign.backgroundRelativePath, maxDimension = 960)
+        assetBridge.getUiBitmap(campaign.backgroundRelativePath, 1280) ?: overviewBg
     }
     val campaignPortrait = remember(campaign.id, assetRevision) {
-        assetBridge.getUiBitmap(campaign.portraitRelativePath, maxDimension = 320)
+        assetBridge.getUiBitmap(campaign.portraitRelativePath, 384)
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xEE110D0A))
-    ) {
+    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF100C08))) {
         if (campaignBg != null) {
             Image(
                 bitmap = campaignBg.asImageBitmap(),
@@ -610,11 +633,7 @@ private fun CampaignSelectOverlay(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0xCC120D09))
-            )
+            Box(modifier = Modifier.fillMaxSize().background(Color(0x99120D09)))
         }
 
         Column(
@@ -623,122 +642,113 @@ private fun CampaignSelectOverlay(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text(
-                        text = "CAMPANHAS CLÁSSICAS — AGE OF KINGS",
-                        color = OpenagePalette.BrassHighlight,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                    Text(
-                        text = "William Wallace • Joana d'Arc • Saladino • Genghis Khan • Barbarossa",
-                        color = OpenagePalette.MutedStone,
-                        fontSize = 11.sp
-                    )
-                }
-                OutlinedButton(
-                    onClick = onBack,
-                    border = BorderStroke(1.dp, OpenagePalette.BrassBorder)
-                ) {
-                    Text("Voltar ao Menu", color = OpenagePalette.ParchmentText)
-                }
+                Text(
+                    text = "CAMPANHAS — AGE OF KINGS",
+                    color = OpenagePalette.BrassHighlight,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                AoE2TexturedButton(
+                    text = "Voltar ao Menu",
+                    textureBitmap = btnBrown,
+                    height = 36.dp,
+                    modifier = Modifier.width(165.dp),
+                    onClick = onBack
+                )
             }
 
             Row(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Left column: 5 Classic Campaigns
+                // Left column: Official Campaign Shields
                 Column(
                     modifier = Modifier
-                        .width(220.dp)
+                        .width(230.dp)
                         .fillMaxHeight()
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    campaigns.forEachIndexed { idx, cam ->
+                    installedCampaigns.forEachIndexed { idx, cam ->
                         val active = idx == selectedCampaignIdx
                         val iconBmp = remember(cam.id, assetRevision) {
-                            assetBridge.getUiBitmap(cam.iconRelativePath, maxDimension = 96)
+                            assetBridge.getUiBitmap(cam.iconRelativePath, 112)
                         }
-                        Surface(
-                            color = if (active) OpenagePalette.BrassBorder.copy(alpha = 0.25f) else OpenagePalette.TimberPanel,
-                            shape = RoundedCornerShape(6.dp),
-                            border = BorderStroke(
-                                width = if (active) 1.5.dp else 1.dp,
-                                color = if (active) OpenagePalette.BrassHighlight else OpenagePalette.BrassBorder.copy(alpha = 0.4f)
-                            ),
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (active) Color(0xCC3C2B17) else Color(0xBB19130D))
+                                .border(
+                                    width = if (active) 1.5.dp else 1.dp,
+                                    color = if (active) OpenagePalette.BrassHighlight else OpenagePalette.BrassBorder.copy(alpha = 0.5f),
+                                    shape = RoundedCornerShape(6.dp)
+                                )
                                 .clickable {
                                     selectedCampaignIdx = idx
                                     selectedMissionIdx = 0
                                 }
+                                .padding(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                if (iconBmp != null) {
-                                    Image(
-                                        bitmap = iconBmp.asImageBitmap(),
-                                        contentDescription = cam.titlePtBr,
-                                        modifier = Modifier
-                                            .size(34.dp)
-                                            .clip(RoundedCornerShape(4.dp))
-                                    )
-                                } else {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(34.dp)
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(OpenagePalette.TimberCard),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "${idx + 1}",
-                                            color = OpenagePalette.BrassHighlight,
-                                            fontWeight = FontWeight.Black
-                                        )
-                                    }
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = cam.titlePtBr,
-                                        color = OpenagePalette.ParchmentText,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1
-                                    )
-                                    Text(
-                                        text = "${cam.missions.size} missões",
-                                        color = OpenagePalette.MutedStone,
-                                        fontSize = 10.sp
-                                    )
-                                }
+                            if (iconBmp != null) {
+                                Image(
+                                    bitmap = iconBmp.asImageBitmap(),
+                                    contentDescription = cam.titlePtBr,
+                                    modifier = Modifier.size(38.dp)
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = cam.titlePtBr,
+                                    color = OpenagePalette.ParchmentText,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = "${cam.missions.size} cenários oficiais",
+                                    color = OpenagePalette.MutedStone,
+                                    fontSize = 10.sp
+                                )
                             }
                         }
                     }
                 }
 
-                // Right column: Mission list + Briefing + Launch buttons
-                Surface(
-                    color = OpenagePalette.TimberPanel.copy(alpha = 0.94f),
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, OpenagePalette.BrassBorder),
-                    modifier = Modifier.weight(1f).fillMaxHeight()
+                // Right column: Official Parchment Briefing Frame
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(8.dp))
                 ) {
+                    if (panelBmp != null) {
+                        Image(
+                            bitmap = panelBmp.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.FillBounds,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(OpenagePalette.TimberPanel.copy(alpha = 0.94f))
+                                .border(1.dp, OpenagePalette.BrassBorder, RoundedCornerShape(8.dp))
+                        )
+                    }
+
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(12.dp),
+                            .padding(16.dp),
                         verticalArrangement = Arrangement.SpaceBetween
                     ) {
                         Row(
@@ -751,16 +761,16 @@ private fun CampaignSelectOverlay(
                                     contentDescription = campaign.titlePtBr,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
-                                        .size(72.dp)
+                                        .size(80.dp)
                                         .clip(RoundedCornerShape(6.dp))
-                                        .border(1.dp, OpenagePalette.BrassBorder, RoundedCornerShape(6.dp))
+                                        .border(1.5.dp, OpenagePalette.BrassBorder, RoundedCornerShape(6.dp))
                                 )
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = campaign.titlePtBr,
                                     color = OpenagePalette.BrassHighlight,
-                                    fontSize = 17.sp,
+                                    fontSize = 18.sp,
                                     fontWeight = FontWeight.ExtraBold
                                 )
                                 Text(
@@ -780,13 +790,13 @@ private fun CampaignSelectOverlay(
                                     text = "Objetivo: ${mission.objectiveLabelPtBr}",
                                     color = OpenagePalette.EmeraldReady,
                                     fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                                    fontWeight = FontWeight.Bold,
                                     maxLines = 2
                                 )
                             }
                         }
 
-                        // Horizontal mission selector strip
+                        // Official mission tabs
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -796,9 +806,9 @@ private fun CampaignSelectOverlay(
                             campaign.missions.forEachIndexed { mIdx, m ->
                                 val selected = mIdx == selectedMissionIdx
                                 Surface(
-                                    color = if (selected) OpenagePalette.BrassBorder else OpenagePalette.TimberCard,
-                                    shape = RoundedCornerShape(5.dp),
-                                    border = BorderStroke(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.6f)),
+                                    color = if (selected) OpenagePalette.BrassBorder else Color(0xBB18120C),
+                                    shape = RoundedCornerShape(4.dp),
+                                    border = BorderStroke(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.7f)),
                                     modifier = Modifier.clickable { selectedMissionIdx = mIdx }
                                 ) {
                                     Text(
@@ -812,36 +822,27 @@ private fun CampaignSelectOverlay(
                             }
                         }
 
-                        // Launch actions
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            OutlinedButton(
-                                onClick = { onPlayMission(campaign, mission, true) },
-                                border = BorderStroke(1.dp, OpenagePalette.BrassBorder)
+                            AoE2TexturedButton(
+                                text = "Introdução & Jogar",
+                                textureBitmap = btnBrown,
+                                height = 40.dp,
+                                modifier = Modifier.width(185.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Movie,
-                                    contentDescription = null,
-                                    tint = OpenagePalette.BrassHighlight,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("Assistir Intro & Jogar", color = OpenagePalette.BrassHighlight)
+                                onPlayMission(campaign, mission, true)
                             }
                             Spacer(Modifier.width(10.dp))
-                            Button(
-                                onClick = { onPlayMission(campaign, mission, false) },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = OpenagePalette.BrassBorder,
-                                    contentColor = OpenagePalette.DeepSlate
-                                )
+                            AoE2TexturedButton(
+                                text = "Iniciar Cenário ${mission.missionNumber}",
+                                textureBitmap = btnBig,
+                                height = 42.dp,
+                                modifier = Modifier.width(195.dp)
                             ) {
-                                Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Jogar Missão ${mission.missionNumber}", fontWeight = FontWeight.Bold)
+                                onPlayMission(campaign, mission, false)
                             }
                         }
                     }
@@ -860,7 +861,6 @@ private fun TopResourceBar(
     tick: Int,
     boxSelectActive: Boolean,
     muted: Boolean,
-    assetReady: Boolean,
     onIdleVillager: () -> Unit,
     onToggleBoxSelect: () -> Unit,
     onToggleFlowField: () -> Unit,
@@ -876,42 +876,60 @@ private fun TopResourceBar(
     val mins = (simulation.elapsedTime.toInt() / 60).toString().padStart(2, '0')
     val secs = (simulation.elapsedTime.toInt() % 60).toString().padStart(2, '0')
 
+    val topbarBg = remember(assetRevision) { assetBridge.getUiBitmap("widgetui/textures/ingame/panels/WEST/topbar.png", 1280) }
+    val ageShield = remember(assetRevision) { assetBridge.getUiBitmap("widgetui/textures/ingame/panels/WEST/shield_feudal_age_west_normal.png", 96) }
     val woodIcon = remember(assetRevision) { assetBridge.getUiBitmap("widgetui/textures/ingame/icons/resource_wood.png", 48) }
     val foodIcon = remember(assetRevision) { assetBridge.getUiBitmap("widgetui/textures/ingame/icons/resource_food.png", 48) }
     val goldIcon = remember(assetRevision) { assetBridge.getUiBitmap("widgetui/textures/ingame/icons/resource_gold.png", 48) }
     val stoneIcon = remember(assetRevision) { assetBridge.getUiBitmap("widgetui/textures/ingame/icons/resource_stone.png", 48) }
     val popIcon = remember(assetRevision) { assetBridge.getUiBitmap("widgetui/textures/ingame/icons/pop.png", 48) }
 
-    Surface(
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(42.dp),
-        color = OpenagePalette.TimberPanel,
-        border = BorderStroke(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.75f))
+            .height(44.dp)
     ) {
+        if (topbarBg != null) {
+            Image(
+                bitmap = topbarBg.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(OpenagePalette.TimberPanel)
+                    .border(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.75f))
+            )
+        }
+
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 8.dp),
+                .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            // Left: Resources & Population
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (ageShield != null) {
+                    Image(
+                        bitmap = ageShield.asImageBitmap(),
+                        contentDescription = "Age Shield",
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
                 ResourceChip("M", res.wood, Color(0xFFB3814C), woodIcon)
                 ResourceChip("C", res.food, Color(0xFFD96459), foodIcon)
                 ResourceChip("O", res.gold, Color(0xFFE8C14F), goldIcon)
                 ResourceChip("P", res.stone, Color(0xFFB4B9C2), stoneIcon)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (popIcon != null) {
-                        Image(
-                            bitmap = popIcon.asImageBitmap(),
-                            contentDescription = "Pop",
-                            modifier = Modifier.size(16.dp)
-                        )
+                        Image(bitmap = popIcon.asImageBitmap(), contentDescription = "Pop", modifier = Modifier.size(16.dp))
                     }
                     Text(
                         text = "$popUsed/$popCap",
@@ -920,14 +938,9 @@ private fun TopResourceBar(
                         fontWeight = FontWeight.Bold
                     )
                 }
-                Text(
-                    text = "$mins:$secs",
-                    color = OpenagePalette.MutedStone,
-                    fontSize = 12.sp
-                )
+                Text(text = "$mins:$secs", color = OpenagePalette.MutedStone, fontSize = 12.sp)
             }
 
-            // Right: Tactical & Engine tools
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -957,11 +970,7 @@ private fun TopResourceBar(
                     )
                 }
                 IconButton(onClick = onOpenAssets, modifier = Modifier.size(32.dp)) {
-                    Icon(
-                        Icons.Filled.CloudDownload,
-                        contentDescription = "Assets",
-                        tint = if (assetReady) OpenagePalette.EmeraldReady else OpenagePalette.BrassBorder
-                    )
+                    Icon(Icons.Filled.CloudDownload, contentDescription = "Pacote Oficial", tint = OpenagePalette.EmeraldReady)
                 }
                 IconButton(onClick = onTogglePause, modifier = Modifier.size(32.dp)) {
                     Icon(
@@ -972,7 +981,7 @@ private fun TopResourceBar(
                 }
                 IconButton(onClick = onToggleMute, modifier = Modifier.size(32.dp)) {
                     Icon(
-                        if (muted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                        if (muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                         contentDescription = "Som",
                         tint = OpenagePalette.ParchmentText
                     )
@@ -1029,14 +1038,34 @@ private fun BottomCommandDock(
     val primaryIcon = remember(primary?.kind, assetRevision) {
         primary?.let { assetBridge.getHudIconForEntity(it.kind) }
     }
+    val bottomBg = remember(assetRevision) {
+        assetBridge.getUiBitmap("widgetui/textures/ingame/panels/WEST/bottombar.png", 1280)
+    }
+    val selectionPanelBg = remember(assetRevision) {
+        assetBridge.getUiBitmap("widgetui/textures/ingame/panels/WEST/single-selection-panel.png", 512)
+    }
 
-    Surface(
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(104.dp),
-        color = OpenagePalette.TimberPanel,
-        border = BorderStroke(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.8f))
+            .height(106.dp)
     ) {
+        if (bottomBg != null) {
+            Image(
+                bitmap = bottomBg.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(OpenagePalette.TimberPanel)
+                    .border(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.8f))
+            )
+        }
+
         Row(
             modifier = Modifier
                 .fillMaxSize()
@@ -1044,64 +1073,80 @@ private fun BottomCommandDock(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Left: Selection Inspector
-            Row(
+            // Left: Official Selection Panel
+            Box(
                 modifier = Modifier
-                    .width(196.dp)
+                    .width(204.dp)
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(6.dp))
-                    .background(OpenagePalette.TimberCard)
-                    .border(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
-                    .padding(8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
             ) {
-                if (primaryIcon != null && simulation.mode != GameMode.EDITOR) {
+                if (selectionPanelBg != null) {
                     Image(
-                        bitmap = primaryIcon.asImageBitmap(),
-                        contentDescription = primary?.kind?.displayName,
+                        bitmap = selectionPanelBg.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Box(
                         modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .border(1.dp, OpenagePalette.BrassBorder, RoundedCornerShape(4.dp))
+                            .fillMaxSize()
+                            .background(OpenagePalette.TimberCard)
+                            .border(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
                     )
                 }
-                Column(
-                    modifier = Modifier.weight(1f).fillMaxHeight(),
-                    verticalArrangement = Arrangement.SpaceBetween
+                Row(
+                    modifier = Modifier.fillMaxSize().padding(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (simulation.mode == GameMode.EDITOR) {
-                        Text("EDITOR DE CENÁRIOS", color = OpenagePalette.BrassHighlight, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        Text("Pincel: ${simulation.editorBrush.name.replace('_', ' ')}", color = OpenagePalette.ParchmentText, fontSize = 11.sp)
-                        Text("Toque no mapa para esculpir", color = OpenagePalette.MutedStone, fontSize = 10.sp)
-                    } else if (primary == null) {
-                        Text("Nenhuma Seleção", color = OpenagePalette.BrassHighlight, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        Text("Toque numa unidade ou prédio.\nArraste para mover a câmera.", color = OpenagePalette.MutedStone, fontSize = 10.sp)
-                    } else {
-                        val baseName = primary.customName ?: primary.kind.displayName
-                        val title = if (selected.size > 1) "$baseName (x${selected.size})" else baseName
-                        Text(title, color = OpenagePalette.BrassHighlight, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                        val detail = when {
-                            primary.kind.resourceKind != null -> "${primary.kind.resourceKind.label}: ${primary.resourceLeft}"
-                            !primary.isConstructed -> "Construindo ${(primary.constructionProgress * 100).toInt()}%"
-                            primary.trainQueue.isNotEmpty() -> "Treinando ${primary.trainQueue.first().kind.displayName} (${primary.trainQueue.size})"
-                            else -> "HP ${primary.hp.toInt()}/${primary.maxHp.toInt()} • ATQ ${primary.kind.attack.toInt()}"
-                        }
-                        Text(detail, color = OpenagePalette.ParchmentText, fontSize = 10.sp, maxLines = 1)
-                        LinearProgressIndicator(
-                            progress = { (primary.hp / primary.maxHp).coerceIn(0f, 1f) },
+                    if (primaryIcon != null && simulation.mode != GameMode.EDITOR) {
+                        Image(
+                            bitmap = primaryIcon.asImageBitmap(),
+                            contentDescription = primary?.kind?.displayName,
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(2.dp)),
-                            color = OpenagePalette.EmeraldReady,
-                            trackColor = OpenagePalette.DeepSlate
+                                .size(46.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .border(1.dp, OpenagePalette.BrassBorder, RoundedCornerShape(4.dp))
                         )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        verticalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        if (simulation.mode == GameMode.EDITOR) {
+                            Text("EDITOR DE CENÁRIOS", color = OpenagePalette.BrassHighlight, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text("Pincel: ${simulation.editorBrush.name.replace('_', ' ')}", color = OpenagePalette.ParchmentText, fontSize = 11.sp)
+                            Text("Toque no mapa para esculpir", color = OpenagePalette.MutedStone, fontSize = 10.sp)
+                        } else if (primary == null) {
+                            Text("Nenhuma Seleção", color = OpenagePalette.BrassHighlight, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("Toque numa unidade ou prédio.", color = OpenagePalette.MutedStone, fontSize = 10.sp)
+                        } else {
+                            val baseName = primary.customName ?: primary.kind.displayName
+                            val title = if (selected.size > 1) "$baseName (x${selected.size})" else baseName
+                            Text(title, color = OpenagePalette.BrassHighlight, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            val detail = when {
+                                primary.kind.resourceKind != null -> "${primary.kind.resourceKind.label}: ${primary.resourceLeft}"
+                                !primary.isConstructed -> "Construindo ${(primary.constructionProgress * 100).toInt()}%"
+                                primary.trainQueue.isNotEmpty() -> "Treinando ${primary.trainQueue.first().kind.displayName} (${primary.trainQueue.size})"
+                                else -> "HP ${primary.hp.toInt()}/${primary.maxHp.toInt()} • ATQ ${primary.kind.attack.toInt()}"
+                            }
+                            Text(detail, color = OpenagePalette.ParchmentText, fontSize = 10.sp, maxLines = 1)
+                            LinearProgressIndicator(
+                                progress = { (primary.hp / primary.maxHp).coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(2.dp)),
+                                color = OpenagePalette.EmeraldReady,
+                                trackColor = OpenagePalette.DeepSlate
+                            )
+                        }
                     }
                 }
             }
 
-            // Center: Contextual Command Grid or Editor Brushes
+            // Center: Contextual Command Grid
             Row(
                 modifier = Modifier
                     .weight(1f)
@@ -1194,7 +1239,7 @@ private fun BottomCommandDock(
                     }
                 } else {
                     Text(
-                        text = "Selecione Centro da Cidade, Quartel, Castelo ou Aldeão para comandar",
+                        text = "Selecione Centro da Cidade, Quartel, Castelo ou Aldeão",
                         color = OpenagePalette.MutedStone,
                         fontSize = 12.sp,
                         modifier = Modifier.padding(horizontal = 8.dp)
@@ -1202,13 +1247,13 @@ private fun BottomCommandDock(
                 }
             }
 
-            // Right: Live Interactive Tactical Minimap
+            // Right: Live Tactical Minimap
             Box(
                 modifier = Modifier
                     .width(152.dp)
                     .fillMaxHeight()
                     .clip(RoundedCornerShape(6.dp))
-                    .border(1.dp, OpenagePalette.BrassBorder, RoundedCornerShape(6.dp))
+                    .border(1.5.dp, OpenagePalette.BrassBorder, RoundedCornerShape(6.dp))
             ) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
@@ -1256,13 +1301,13 @@ private fun CommandButton(
 ) {
     Button(
         onClick = onClick,
-        shape = RoundedCornerShape(6.dp),
+        shape = RoundedCornerShape(5.dp),
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
         colors = ButtonDefaults.buttonColors(
-            containerColor = if (highlighted) OpenagePalette.BrassBorder else OpenagePalette.TimberCard,
+            containerColor = if (highlighted) OpenagePalette.BrassBorder else Color(0xDD221911),
             contentColor = if (highlighted) OpenagePalette.DeepSlate else OpenagePalette.ParchmentText
         ),
-        border = BorderStroke(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.7f)),
+        border = BorderStroke(1.dp, OpenagePalette.BrassBorder.copy(alpha = 0.75f)),
         modifier = Modifier.height(74.dp)
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1271,7 +1316,7 @@ private fun CommandButton(
                     bitmap = iconBitmap.asImageBitmap(),
                     contentDescription = label,
                     modifier = Modifier
-                        .size(24.dp)
+                        .size(26.dp)
                         .clip(RoundedCornerShape(3.dp))
                 )
             } else {
@@ -1296,25 +1341,52 @@ private fun MatchOutcomeOverlay(
     victory: Boolean,
     elapsedSec: Int,
     missionTitle: String?,
+    assetBridge: GenieAssetBridge,
+    assetRevision: Int,
     onPlayAgain: () -> Unit,
     onBackToTitle: () -> Unit
 ) {
+    val panelBmp = remember(assetRevision) {
+        assetBridge.getUiBitmap("widgetui/textures/backgrounds/popup_menu_bg.png", 640)
+    }
+    val btnBig = remember(assetRevision) {
+        assetBridge.getUiBitmap("widgetui/textures/menu/buttons/button_big_normal.png", 512)
+    }
+    val btnBrown = remember(assetRevision) {
+        assetBridge.getUiBitmap("widgetui/textures/menu/buttons/button_brown_4k_normal.png", 512)
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xBB0E0B08)),
         contentAlignment = Alignment.Center
     ) {
-        Surface(
-            color = OpenagePalette.TimberPanel,
-            shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.5.dp, OpenagePalette.BrassBorder),
-            modifier = Modifier.width(380.dp)
+        Box(
+            modifier = Modifier
+                .width(420.dp)
+                .height(230.dp)
+                .clip(RoundedCornerShape(8.dp))
         ) {
+            if (panelBmp != null) {
+                Image(
+                    bitmap = panelBmp.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.FillBounds,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(OpenagePalette.TimberPanel)
+                        .border(1.5.dp, OpenagePalette.BrassBorder, RoundedCornerShape(8.dp))
+                )
+            }
             Column(
-                modifier = Modifier.padding(24.dp),
+                modifier = Modifier.fillMaxSize().padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
                     text = if (victory) "VITÓRIA!" else "DERROTA",
@@ -1335,19 +1407,21 @@ private fun MatchOutcomeOverlay(
                     color = OpenagePalette.ParchmentText,
                     fontSize = 13.sp
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
-                        onClick = onPlayAgain,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = OpenagePalette.BrassBorder,
-                            contentColor = OpenagePalette.DeepSlate
-                        )
-                    ) {
-                        Text("Jogar Novamente", fontWeight = FontWeight.Bold)
-                    }
-                    OutlinedButton(onClick = onBackToTitle) {
-                        Text("Menu Principal", color = OpenagePalette.ParchmentText)
-                    }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    AoE2TexturedButton(
+                        text = "Jogar Novamente",
+                        textureBitmap = btnBig,
+                        height = 40.dp,
+                        modifier = Modifier.width(170.dp),
+                        onClick = onPlayAgain
+                    )
+                    AoE2TexturedButton(
+                        text = "Menu Principal",
+                        textureBitmap = btnBrown,
+                        height = 40.dp,
+                        modifier = Modifier.width(160.dp),
+                        onClick = onBackToTitle
+                    )
                 }
             }
         }
@@ -1355,20 +1429,12 @@ private fun MatchOutcomeOverlay(
 }
 
 @Composable
-private fun SteamAssetManagerDialog(
-    assetState: AssetInstallState,
-    onDownloadPack: (url: String, sha256: String) -> Unit,
-    onRescan: () -> Unit,
+private fun InstalledPackInfoDialog(
+    assetState: AssetInstallState.Ready,
+    onReinstall: () -> Unit,
     onClearAssets: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    var downloadUrl by remember { mutableStateOf(ClassicPackDefaults.SHARE_URL) }
-    var expectedSha by remember { mutableStateOf(ClassicPackDefaults.EXPECTED_SHA256) }
-
-    val isBusy = assetState is AssetInstallState.Downloading ||
-        assetState is AssetInstallState.Extracting ||
-        assetState is AssetInstallState.Verifying
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1379,12 +1445,10 @@ private fun SteamAssetManagerDialog(
             color = OpenagePalette.TimberPanel,
             shape = RoundedCornerShape(10.dp),
             border = BorderStroke(1.5.dp, OpenagePalette.BrassBorder),
-            modifier = Modifier.width(540.dp)
+            modifier = Modifier.width(500.dp)
         ) {
             Column(
-                modifier = Modifier
-                    .padding(18.dp)
-                    .verticalScroll(rememberScrollState()),
+                modifier = Modifier.padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
@@ -1393,166 +1457,57 @@ private fun SteamAssetManagerDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Gerenciador do Pacote Clássico AoE2:DE",
+                        text = "Pacote Oficial Instalado",
                         color = OpenagePalette.BrassHighlight,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )
-                    IconButton(onClick = onDismiss, enabled = !isBusy, modifier = Modifier.size(30.dp)) {
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
                         Icon(Icons.Filled.Close, contentDescription = "Fechar", tint = OpenagePalette.ParchmentText)
                     }
                 }
 
-                when (assetState) {
-                    is AssetInstallState.Checking -> {
-                        Text("Inspecionando diretório local de assets...", color = OpenagePalette.ParchmentText, fontSize = 12.sp)
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    }
-
-                    is AssetInstallState.NotInstalled -> {
-                        Text(
-                            text = "Pacote oficial ainda não instalado. O jogo está pronto para baixar e extrair seu openage_aoe2_classico.zip direto do Google Drive com validação SHA-256.",
-                            color = OpenagePalette.ParchmentText,
-                            fontSize = 12.sp
-                        )
-                    }
-
-                    is AssetInstallState.Downloading -> {
-                        val sizeText = if (assetState.totalBytes > 0L) {
-                            "${formatMb(assetState.bytesDownloaded)} / ${formatMb(assetState.totalBytes)} (${(assetState.progress * 100).toInt()}%)"
-                        } else {
-                            "${formatMb(assetState.bytesDownloaded)} baixados..."
-                        }
-                        Text(
-                            text = "Baixando ${assetState.currentFile}: $sizeText",
-                            color = OpenagePalette.BrassHighlight,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        if (assetState.progress >= 0f) {
-                            LinearProgressIndicator(
-                                progress = { assetState.progress.coerceIn(0f, 1f) },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        }
-                    }
-
-                    is AssetInstallState.Verifying -> {
-                        Text(
-                            text = assetState.currentFile,
-                            color = OpenagePalette.BrassHighlight,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    }
-
-                    is AssetInstallState.Extracting -> {
-                        val pct = if (assetState.progress >= 0f) " (${(assetState.progress * 100).toInt()}%)" else ""
-                        Text(
-                            text = "Extraindo$pct: ${assetState.currentEntry}",
-                            color = OpenagePalette.ParchmentText,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (assetState.progress >= 0f) {
-                            LinearProgressIndicator(
-                                progress = { assetState.progress.coerceIn(0f, 1f) },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        }
-                    }
-
-                    is AssetInstallState.Ready -> {
-                        Text(
-                            text = "Instalado: ${assetState.manifest.sourceLabel} (${assetState.manifest.totalFiles} arquivos • ${formatMb(assetState.manifest.totalBytes)})",
-                            color = OpenagePalette.EmeraldReady,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "Sprites .sld: ${assetState.spriteCount} • Terrenos .dds: ${assetState.terrainCount} • Menus/UI: ${assetState.uiTextureCount}\nCampanhas: ${assetState.campaignCount} • Áudio Wwise: ${assetState.audioCount} • Vídeos: ${assetState.videoCount}",
-                            color = OpenagePalette.ParchmentText,
-                            fontSize = 11.sp
-                        )
-                    }
-
-                    is AssetInstallState.Error -> {
-                        Text(
-                            text = "Erro: ${assetState.message}",
-                            color = OpenagePalette.CrimsonAlert,
-                            fontSize = 12.sp
-                        )
-                    }
-                }
-
-                OutlinedTextField(
-                    value = downloadUrl,
-                    onValueChange = { downloadUrl = it },
-                    enabled = !isBusy,
-                    singleLine = true,
-                    label = { Text("URL do Pacote ZIP (Google Drive ou HTTPS)", fontSize = 11.sp) },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = OpenagePalette.ParchmentText,
-                        unfocusedTextColor = OpenagePalette.ParchmentText,
-                        focusedBorderColor = OpenagePalette.BrassHighlight,
-                        unfocusedBorderColor = OpenagePalette.BrassBorder.copy(alpha = 0.6f),
-                        focusedLabelColor = OpenagePalette.BrassHighlight,
-                        unfocusedLabelColor = OpenagePalette.MutedStone
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
                 Text(
-                    text = "SHA-256 esperado: ${expectedSha.take(24)}…",
+                    text = "${assetState.manifest.sourceLabel} • ${assetState.manifest.totalFiles} arquivos",
+                    color = OpenagePalette.EmeraldReady,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Sprites .sld: ${assetState.spriteCount} • Terrenos .dds: ${assetState.terrainCount} • Menus/UI: ${assetState.uiTextureCount}\nCampanhas: ${assetState.campaignCount} • Áudio Wwise: ${assetState.audioCount} • Vídeos: ${assetState.videoCount}",
+                    color = OpenagePalette.ParchmentText,
+                    fontSize = 12.sp
+                )
+                Text(
+                    text = "Pasta: ${assetState.storagePath}",
                     color = OpenagePalette.MutedStone,
                     fontSize = 10.sp
                 )
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onClearAssets, enabled = !isBusy) {
-                            Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(15.dp), tint = OpenagePalette.CrimsonAlert)
-                            Spacer(Modifier.width(4.dp))
-                            Text("Limpar", color = OpenagePalette.CrimsonAlert, fontSize = 12.sp)
-                        }
-                        OutlinedButton(onClick = onRescan, enabled = !isBusy) {
-                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(15.dp), tint = OpenagePalette.ParchmentText)
-                            Spacer(Modifier.width(4.dp))
-                            Text("Reescanear", color = OpenagePalette.ParchmentText, fontSize = 12.sp)
-                        }
+                    OutlinedButton(onClick = onClearAssets) {
+                        Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(15.dp), tint = OpenagePalette.CrimsonAlert)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Remover Pacote", color = OpenagePalette.CrimsonAlert, fontSize = 12.sp)
                     }
-
                     Button(
-                        onClick = { onDownloadPack(downloadUrl, expectedSha) },
-                        enabled = !isBusy && downloadUrl.isNotBlank(),
+                        onClick = onReinstall,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = OpenagePalette.BrassBorder,
                             contentColor = OpenagePalette.DeepSlate
                         )
                     ) {
-                        Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Baixar & Instalar ZIP", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text("Rebaixar em Segundo Plano", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                 }
             }
         }
     }
-}
-
-private fun formatMb(bytes: Long): String {
-    val mb = bytes / (1024.0 * 1024.0)
-    return String.format(java.util.Locale.US, "%.1f MB", mb)
 }
 
 private class MinimapTouchView(

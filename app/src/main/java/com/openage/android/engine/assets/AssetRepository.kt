@@ -57,6 +57,12 @@ class AssetRepository(private val context: Context) {
     private val _state = MutableStateFlow<AssetInstallState>(AssetInstallState.Checking)
     val state: StateFlow<AssetInstallState> = _state.asStateFlow()
 
+    @Volatile
+    private var activeCall: okhttp3.Call? = null
+
+    @Volatile
+    private var cancelRequested: Boolean = false
+
     val assetsRootDir: File
         get() {
             val base = context.getExternalFilesDir("openage_assets")
@@ -68,7 +74,31 @@ class AssetRepository(private val context: Context) {
     private val manifestFile: File
         get() = File(assetsRootDir, "manifest.json")
 
+    fun cancelActiveDownload() {
+        cancelRequested = true
+        activeCall?.cancel()
+        activeCall = null
+        val partialBytes = File(assetsRootDir, "openage_aoe2_classico.zip.tmp").takeIf { it.isFile }?.length() ?: 0L
+        val detail = if (partialBytes > 0L) {
+            val mb = String.format(java.util.Locale.US, "%.1f MB", partialBytes / (1024.0 * 1024.0))
+            "Download pausado ($mb salvos). Toque em Baixar para retomar de onde parou."
+        } else {
+            "Download cancelado. Toque em Baixar para instalar o pacote oficial."
+        }
+        _state.value = AssetInstallState.NotInstalled(
+            storagePath = assetsRootDir.absolutePath,
+            detail = detail
+        )
+    }
+
     suspend fun scanInstalledAssets(): AssetInstallState = withContext(Dispatchers.IO) {
+        if (_state.value is AssetInstallState.Downloading ||
+            _state.value is AssetInstallState.Extracting ||
+            _state.value is AssetInstallState.Verifying
+        ) {
+            return@withContext _state.value
+        }
+
         _state.value = AssetInstallState.Checking
         val root = assetsRootDir
         val existingFiles = root.walkTopDown()
@@ -76,13 +106,28 @@ class AssetRepository(private val context: Context) {
             .toList()
 
         if (existingFiles.isEmpty()) {
-            val notInstalled = AssetInstallState.NotInstalled(storagePath = root.absolutePath)
+            val partialBytes = File(root, "openage_aoe2_classico.zip.tmp").takeIf { it.isFile }?.length() ?: 0L
+            val detail = if (partialBytes > 0L) {
+                val mb = String.format(java.util.Locale.US, "%.1f MB", partialBytes / (1024.0 * 1024.0))
+                "Download parcial encontrado ($mb). Toque para continuar em segundo plano."
+            } else {
+                "Pacote oficial ainda não instalado. Baixe o openage_aoe2_classico.zip para iniciar o jogo."
+            }
+            val notInstalled = AssetInstallState.NotInstalled(storagePath = root.absolutePath, detail = detail)
             _state.value = notInstalled
             return@withContext notInstalled
         }
 
         val manifest = loadOrBuildManifest(root, existingFiles)
         val ready = buildReadyState(root, manifest, existingFiles)
+        if (ready.spriteCount == 0 || ready.terrainCount == 0 || ready.uiTextureCount == 0) {
+            val incomplete = AssetInstallState.NotInstalled(
+                storagePath = root.absolutePath,
+                detail = "Assets incompletos detectados (SLD: ${ready.spriteCount}, Terrenos: ${ready.terrainCount}, UI: ${ready.uiTextureCount}). Baixe o pacote oficial completo."
+            )
+            _state.value = incomplete
+            return@withContext incomplete
+        }
         _state.value = ready
         ready
     }
@@ -128,6 +173,7 @@ class AssetRepository(private val context: Context) {
     ): Result<AssetInstallState> = withContext(Dispatchers.IO) {
         val root = assetsRootDir
         val tempZip = File(root, "openage_aoe2_classico.zip.tmp")
+        cancelRequested = false
         try {
             val driveFileId = GoogleDriveUrlResolver.extractDriveFileId(url)
             var currentUrl = GoogleDriveUrlResolver.toDirectDownloadUrl(url)
@@ -136,13 +182,13 @@ class AssetRepository(private val context: Context) {
                 progress = 0f,
                 bytesDownloaded = if (tempZip.exists()) tempZip.length() else 0L,
                 totalBytes = -1L,
-                currentFile = "Conectando ao servidor..."
+                currentFile = "Conectando ao Google Drive..."
             )
 
             // Resolve Google Drive interstitial HTML if returned, then stream binary archive
             var resolvedBinary = false
             var attempts = 0
-            while (!resolvedBinary && attempts < 3) {
+            while (!resolvedBinary && attempts < 3 && !cancelRequested) {
                 attempts++
                 val existingLen = if (tempZip.exists()) tempZip.length() else 0L
                 val reqBuilder = Request.Builder()
@@ -152,7 +198,9 @@ class AssetRepository(private val context: Context) {
                     reqBuilder.header("Range", "bytes=$existingLen-")
                 }
 
-                httpClient.newCall(reqBuilder.build()).execute().use { response ->
+                val call = httpClient.newCall(reqBuilder.build())
+                activeCall = call
+                call.execute().use { response ->
                     if (response.code == 416 && existingLen > 0L) {
                         // Already downloaded fully; proceed directly to SHA-256 verification
                         resolvedBinary = true
@@ -187,7 +235,7 @@ class AssetRepository(private val context: Context) {
                             var downloaded = if (appendMode) existingLen else 0L
                             var lastEmit = 0L
 
-                            while (true) {
+                            while (!cancelRequested) {
                                 val read = input.read(buffer)
                                 if (read < 0) break
                                 output.write(buffer, 0, read)
@@ -211,8 +259,16 @@ class AssetRepository(private val context: Context) {
                             }
                         }
                     }
+                    if (cancelRequested) {
+                        return@withContext Result.failure(IllegalStateException("Download pausado pelo usuário."))
+                    }
                     resolvedBinary = true
                 }
+                activeCall = null
+            }
+
+            if (cancelRequested) {
+                return@withContext Result.failure(IllegalStateException("Download pausado pelo usuário."))
             }
 
             if (!resolvedBinary || !tempZip.isFile || tempZip.length() < 64L) {
@@ -238,9 +294,16 @@ class AssetRepository(private val context: Context) {
             val manifest = buildManifestFromFiles(root, extractedFiles, edition, sourceLabel)
             saveManifest(manifest)
             val ready = buildReadyState(root, manifest, extractedFiles)
+            if (ready.spriteCount == 0 || ready.terrainCount == 0 || ready.uiTextureCount == 0) {
+                error("O ZIP foi extraído, mas faltam arquivos oficiais (SLD: ${ready.spriteCount}, Terrenos: ${ready.terrainCount}, UI: ${ready.uiTextureCount}).")
+            }
             _state.value = ready
             Result.success(ready)
         } catch (e: Exception) {
+            activeCall = null
+            if (cancelRequested) {
+                return@withContext Result.failure(e)
+            }
             val failed = AssetInstallState.Error(
                 message = e.message ?: "Falha ao instalar o pacote ZIP.",
                 storagePath = root.absolutePath

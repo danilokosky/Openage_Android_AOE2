@@ -330,4 +330,31 @@ object CampaignCatalog {
         }
         return result
     }
+
+    /**
+     * Loads only the campaigns present in the user's extracted official pack, hydrating scenario
+     * names directly from `.aoe2campaign` archive headers and `cam*.json` metadata when available.
+     */
+    fun loadInstalledCampaigns(assetsRootDir: File): List<ClassicCampaign> {
+        val archiveHeaders = inspectInstalledCampaignArchives(assetsRootDir)
+        return classicCampaigns.filter { cam ->
+            File(assetsRootDir, cam.jsonMetadataPath).isFile ||
+                File(assetsRootDir, cam.campaignArchivePath).isFile
+        }.map { cam ->
+            val header = archiveHeaders[cam.id]
+            if (header == null || header.scenarioNames.isEmpty()) {
+                cam
+            } else {
+                val hydratedMissions = cam.missions.mapIndexed { idx, spec ->
+                    val officialName = header.scenarioNames.getOrNull(idx)
+                    if (!officialName.isNullOrBlank()) {
+                        spec.copy(titlePtBr = "${idx + 1}. $officialName")
+                    } else {
+                        spec
+                    }
+                }
+                cam.copy(missions = hydratedMissions)
+            }
+        }
+    }
 }

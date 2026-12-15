@@ -1,14 +1,20 @@
 package com.openage.android
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.openage.android.audio.SoundManager
 import com.openage.android.engine.assets.AssetRepository
+import com.openage.android.engine.assets.AssetRepositoryProvider
 import com.openage.android.engine.assets.GenieAssetBridge
 import com.openage.android.engine.gamestate.GameSimulation
 import com.openage.android.renderer.GameSurfaceView
@@ -32,8 +38,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableImmersiveFullscreen()
+        requestNotificationPermissionIfNeeded()
 
-        assetRepository = AssetRepository(applicationContext)
+        assetRepository = AssetRepositoryProvider.get(applicationContext)
         assetBridge = GenieAssetBridge(assetRepository.assetsRootDir)
         soundManager = SoundManager()
         simulation = GameSimulation(seed = 1453L).apply {
@@ -92,5 +99,21 @@ class MainActivity : ComponentActivity() {
         controller.hide(WindowInsetsCompat.Type.systemBars())
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    1001
+                )
+            }
+        }
     }
 }
