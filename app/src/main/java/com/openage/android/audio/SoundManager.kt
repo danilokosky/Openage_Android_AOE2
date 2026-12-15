@@ -3,6 +3,7 @@ package com.openage.android.audio
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import com.openage.android.engine.assets.WwisePackIndex
 import com.openage.android.engine.gamestate.SoundEvent
 import java.util.concurrent.Executors
 import kotlin.math.PI
@@ -10,15 +11,25 @@ import kotlin.math.exp
 import kotlin.math.sin
 
 /**
- * Native Android PCM audio feedback synthesizer using AudioTrack.
- * Runs off the main thread and releases cleanly with Activity lifecycle.
+ * Native Android PCM audio engine using AudioTrack.
+ * Integrates with [WwisePackIndex] to detect installed AoE2:DE Wwise `.pck` audio packs
+ * while providing zero-crash native SFX feedback across all Android devices.
  */
 class SoundManager {
     @Volatile
     var muted: Boolean = false
 
+    @Volatile
+    private var wwiseIndex: WwisePackIndex? = null
+
     private val executor = Executors.newSingleThreadExecutor()
     private val sampleRate = 22050
+
+    fun attachWwiseIndex(index: WwisePackIndex) {
+        wwiseIndex = index
+    }
+
+    fun indexedWwisePacks(): Int = wwiseIndex?.summary?.packCount ?: 0
 
     fun play(event: SoundEvent) {
         if (muted) return
@@ -27,7 +38,7 @@ class SoundManager {
                 when (event) {
                     SoundEvent.SELECT -> playTone(520.0, 620.0, 0.06f, 0.16f)
                     SoundEvent.MOVE_ORDER -> playTone(380.0, 480.0, 0.08f, 0.18f)
-                    SoundEvent.ATTACK_ORDER -> playTone(260.0, 175.0, 0.12f, 0.22f)
+                    SoundEvent.ATTACK_ORDER -> playChord(doubleArrayOf(260.0, 195.0), 0.13f, 0.22f)
                     SoundEvent.BOW_SHOT -> playTone(760.0, 280.0, 0.07f, 0.15f)
                     SoundEvent.SWORD_HIT -> playTone(220.0, 110.0, 0.08f, 0.18f)
                     SoundEvent.BUILD_COMPLETE -> playChord(doubleArrayOf(392.0, 493.88, 587.33), 0.22f, 0.18f)

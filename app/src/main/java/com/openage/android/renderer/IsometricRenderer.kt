@@ -17,6 +17,7 @@ import com.openage.android.engine.gamestate.EntityKind
 import com.openage.android.engine.gamestate.Faction
 import com.openage.android.engine.gamestate.GameSimulation
 import com.openage.android.engine.gamestate.TerrainType
+import com.openage.android.engine.gamestate.UnitOrderType
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -298,20 +299,44 @@ class IsometricRenderer(
         val shadowR = entity.kind.radius * 28f
         canvas.drawOval(cx - shadowR, cy - shadowR * 0.45f, cx + shadowR, cy + shadowR * 0.45f, fillPaint)
 
-        // If user has installed official Steam-extracted sprites, draw them first!
-        val steamSprite = assetBridge.getEntitySprite(entity.kind)
+        // If user has installed official AoE2:DE SLD sprites, draw them with hotspot alignment!
+        val isMoving = entity.waypoints.isNotEmpty() || entity.orderType == UnitOrderType.MOVE
+        val isAttacking = entity.orderType == UnitOrderType.ATTACK && entity.attackTimer > 0f
+        val steamSprite = assetBridge.getEntitySprite(
+            kind = entity.kind,
+            faction = entity.faction,
+            heroSpriteSlug = entity.heroSpriteSlug,
+            isMoving = isMoving,
+            isAttacking = isAttacking
+        )
         if (steamSprite != null) {
-            val drawW = entity.kind.radius * 84f
-            val aspect = steamSprite.height.toFloat() / steamSprite.width.coerceAtLeast(1)
-            val drawH = drawW * aspect
-            dstRect.set(cx - drawW * 0.5f, cy - drawH + 10f, cx + drawW * 0.5f, cy + 10f)
-            canvas.drawBitmap(steamSprite, null, dstRect, null)
+            val bmp = steamSprite.bitmap
+            val scale = when (entity.kind.category) {
+                EntityCategory.BUILDING -> 0.56f
+                EntityCategory.RESOURCE -> 0.58f
+                EntityCategory.UNIT -> if (entity.kind == EntityKind.HERO) 0.72f else 0.62f
+            }
+            val drawW = bmp.width * scale
+            val drawH = bmp.height * scale
+            val hotX = steamSprite.hotspotX * scale
+            val hotY = steamSprite.hotspotY * scale
+            dstRect.set(cx - hotX, cy - hotY, cx - hotX + drawW, cy - hotY + drawH)
+            canvas.drawBitmap(bmp, null, dstRect, null)
         } else {
             when (entity.kind.category) {
                 EntityCategory.RESOURCE -> drawProceduralResource(canvas, entity, cx, cy)
                 EntityCategory.BUILDING -> drawProceduralBuilding(canvas, entity, cx, cy)
                 EntityCategory.UNIT -> drawProceduralUnit(canvas, entity, cx, cy)
             }
+        }
+
+        // Hero nameplate
+        val heroLabel = entity.customName
+        if (heroLabel != null && (entity.selected || entity.kind == EntityKind.HERO)) {
+            textPaint.textSize = 11f
+            textPaint.color = Color.rgb(252, 224, 128)
+            textPaint.alpha = 235
+            canvas.drawText(heroLabel, cx, cy - 38f, textPaint)
         }
 
         // Hit flash ring
@@ -387,6 +412,7 @@ class IsometricRenderer(
             EntityKind.TOWN_CENTER -> 36f
             EntityKind.BARRACKS -> 30f
             EntityKind.WATCH_TOWER -> 44f
+            EntityKind.CASTLE -> 52f
             else -> 22f
         } * scale
 
@@ -471,6 +497,15 @@ class IsometricRenderer(
                 strokePaint.color = Color.rgb(146, 98, 48)
                 strokePaint.strokeWidth = 2f
                 canvas.drawArc(cx + 2f, cy - 18f + bob, cx + 12f, cy - 4f + bob, -75f, 150f, false, strokePaint)
+            }
+            EntityKind.HERO -> {
+                // Golden aura ring + greatsword
+                strokePaint.color = Color.rgb(245, 206, 86)
+                strokePaint.strokeWidth = 2.4f
+                canvas.drawCircle(cx, cy - 11f + bob, 9.5f, strokePaint)
+                strokePaint.color = Color.rgb(236, 240, 248)
+                strokePaint.strokeWidth = 2.6f
+                canvas.drawLine(cx + 6f, cy - 10f + bob, cx + 15f, cy - 24f + bob, strokePaint)
             }
             EntityKind.VILLAGER -> {
                 if (entity.carryAmount > 0) {

@@ -44,6 +44,9 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             assetRepository.scanInstalledAssets()
+            assetBridge.reloadMetadata()
+            soundManager.attachWwiseIndex(assetBridge.wwiseIndex)
+            renderer.invalidateTerrainCache()
         }
 
         setContent {

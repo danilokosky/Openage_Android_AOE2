@@ -81,8 +81,17 @@ class EngineUnitTest {
         val afterVillagers = sim.entities.count { it.faction == Faction.PLAYER && it.kind == EntityKind.VILLAGER }
         assertEquals(beforeVillagers + 1, afterVillagers)
 
-        // Place house foundation
-        val foundation = sim.placeBuildingFoundation(EntityKind.HOUSE, tc.x + 5.0f, tc.y + 5.0f, Faction.PLAYER)
+        // Place house foundation on a guaranteed clear tile near the Town Center
+        val candidate = (-6..6).flatMap { dx ->
+            (-6..6).map { dy -> (tc.x.toInt() + dx) to (tc.y.toInt() + dy) }
+        }.firstOrNull { (tx, ty) -> sim.canPlaceBuilding(EntityKind.HOUSE, tx, ty) }
+        assertNotNull("Expected at least one clear buildable tile near Town Center", candidate)
+        val foundation = sim.placeBuildingFoundation(
+            EntityKind.HOUSE,
+            candidate!!.first.toFloat(),
+            candidate.second.toFloat(),
+            Faction.PLAYER
+        )
         assertNotNull(foundation)
 
         // Clear enemy faction and verify victory transition

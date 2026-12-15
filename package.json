@@ -1,0 +1,12 @@
+{
+  "name": "openage-android-workspace",
+  "private": true,
+  "version": "0.6.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/preview-server.mjs",
+    "start": "node scripts/preview-server.mjs",
+    "build": "node scripts/verify-android.mjs",
+    "lint": "node scripts/verify-android.mjs"
+  }
+}

@@ -125,6 +125,20 @@ enum class EntityKind(
         popCost = 1,
         genieUnitId = 448
     ),
+    HERO(
+        displayName = "Hero",
+        category = EntityCategory.UNIT,
+        maxHp = 280f,
+        attack = 22f,
+        attackRange = 1.1f,
+        attackCooldown = 0.95f,
+        moveSpeed = 3.15f,
+        radius = 0.44f,
+        footprint = 1,
+        sightRadius = 8.5f,
+        popCost = 0,
+        genieUnitId = 432
+    ),
 
     // Buildings
     TOWN_CENTER(
@@ -200,6 +214,21 @@ enum class EntityKind(
         woodCost = 50,
         stoneCost = 125,
         genieUnitId = 79
+    ),
+    CASTLE(
+        displayName = "Castle",
+        category = EntityCategory.BUILDING,
+        maxHp = 2400f,
+        attack = 18f,
+        attackRange = 7.8f,
+        attackCooldown = 1.0f,
+        moveSpeed = 0f,
+        radius = 1.65f,
+        footprint = 3,
+        sightRadius = 10.0f,
+        stoneCost = 350,
+        popProvided = 20,
+        genieUnitId = 82
     ),
 
     // Natural resources
@@ -346,7 +375,9 @@ data class Entity(
     var rallyX: Float = x + 2.2f,
     var rallyY: Float = y + 2.2f,
     var animPhase: Float = 0f,
-    var hitFlash: Float = 0f
+    var hitFlash: Float = 0f,
+    var customName: String? = null,
+    var heroSpriteSlug: String? = null
 )
 
 data class Projectile(
@@ -390,6 +421,7 @@ enum class GameStatus {
 
 enum class GameMode {
     SKIRMISH,
+    CAMPAIGN,
     EDITOR
 }
 

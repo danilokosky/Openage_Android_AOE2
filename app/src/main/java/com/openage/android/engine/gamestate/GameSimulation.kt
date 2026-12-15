@@ -1,5 +1,7 @@
 package com.openage.android.engine.gamestate
 
+import com.openage.android.engine.assets.CampaignMissionSpec
+import com.openage.android.engine.assets.CampaignObjectiveType
 import com.openage.android.engine.coord.CameraState
 import com.openage.android.engine.coord.IsoConstants
 import com.openage.android.engine.coord.IsoCoords
@@ -44,6 +46,8 @@ class GameSimulation(
 
     var pendingBuildKind: EntityKind? = null
     var editorBrush: EditorBrush = EditorBrush.GRASS
+    var activeMission: CampaignMissionSpec? = null
+        private set
 
     // Openage-inspired economy history curve (time-indexed total player wealth)
     val economyCurve = ContinuousFloatCurve(830f)
@@ -78,6 +82,7 @@ class GameSimulation(
         aiDecisionTimer = 0f
         economySampleTimer = 0f
         pendingBuildKind = null
+        activeMission = null
         mode = startMode
         paused = false
         status = GameStatus.PLAYING
@@ -93,6 +98,82 @@ class GameSimulation(
         enemyResources.stone = 120
 
         terrainVersion++
+        centerCameraOnPlayerBase()
+    }
+
+    fun startCampaignMission(mission: CampaignMissionSpec) {
+        reset(seed = mission.seed, startMode = GameMode.CAMPAIGN)
+        activeMission = mission
+
+        playerResources.wood = mission.startWood
+        playerResources.food = mission.startFood
+        playerResources.gold = mission.startGold
+        playerResources.stone = mission.startStone
+
+        val playerTc = entities.firstOrNull { it.faction == Faction.PLAYER && it.kind == EntityKind.TOWN_CENTER }
+        val baseX = playerTc?.x ?: 9f
+        val baseY = playerTc?.y ?: 9f
+
+        // Spawn iconic campaign Hero
+        val heroSpot = if (playerTc != null) findSpawnSpotNear(playerTc) else Vec2(baseX + 2f, baseY + 2f)
+        val hero = Entity(
+            id = nextEntityId++,
+            kind = EntityKind.HERO,
+            faction = Faction.PLAYER,
+            x = heroSpot.x,
+            y = heroSpot.y,
+            customName = mission.heroName,
+            heroSpriteSlug = mission.heroSpriteSlug,
+            selected = true
+        )
+        entities.add(hero)
+
+        // Spawn starting campaign army near base
+        mission.startingArmy.forEachIndexed { idx, kind ->
+            val ox = 2.4f + (idx % 3) * 0.9f
+            val oy = 1.6f + (idx / 3) * 0.9f
+            val tx = (baseX + ox).coerceIn(2f, mapSize - 3f)
+            val ty = (baseY + oy).coerceIn(2f, mapSize - 3f)
+            if (tiles[ty.toInt() * mapSize + tx.toInt()].terrain.passable) {
+                entities.add(
+                    Entity(
+                        id = nextEntityId++,
+                        kind = kind,
+                        faction = Faction.PLAYER,
+                        x = tx,
+                        y = ty
+                    )
+                )
+            }
+        }
+
+        // Scale enemy garrison by mission strength
+        val enemyTc = entities.firstOrNull { it.faction == Faction.ENEMY && it.kind == EntityKind.TOWN_CENTER }
+        if (enemyTc != null) {
+            val extraGuards = (mission.enemyStrength * 2).coerceIn(0, 6)
+            for (i in 0 until extraGuards) {
+                val kind = if (i % 2 == 0) EntityKind.SWORDSMAN else EntityKind.ARCHER
+                val spot = findSpawnSpotNear(enemyTc)
+                entities.add(
+                    Entity(
+                        id = nextEntityId++,
+                        kind = kind,
+                        faction = Faction.ENEMY,
+                        x = (spot.x + (i % 3) * 0.5f).coerceIn(2f, mapSize - 3f),
+                        y = (spot.y + (i / 3) * 0.5f).coerceIn(2f, mapSize - 3f)
+                    )
+                )
+            }
+            if (mission.enemyStrength >= 3) {
+                placeBuildingFoundation(
+                    EntityKind.CASTLE,
+                    (enemyTc.x - 4f).coerceIn(3f, mapSize - 4f),
+                    (enemyTc.y - 2f).coerceIn(3f, mapSize - 4f),
+                    faction = Faction.ENEMY,
+                    instant = true
+                )
+            }
+        }
         centerCameraOnPlayerBase()
     }
 
@@ -436,8 +517,8 @@ class GameSimulation(
         // Cleanup destroyed entities / depleted resources
         entities.removeAll { it.hp <= 0f || (it.kind.category == EntityCategory.RESOURCE && it.resourceLeft <= 0) }
 
-        // Enemy AI commander (skirmish mode only)
-        if (mode == GameMode.SKIRMISH) {
+        // Enemy AI commander (skirmish & campaign modes)
+        if (mode == GameMode.SKIRMISH || mode == GameMode.CAMPAIGN) {
             aiDecisionTimer += dt
             if (aiDecisionTimer >= 2.2f) {
                 aiDecisionTimer = 0f
@@ -853,10 +934,53 @@ class GameSimulation(
     private fun checkVictoryDefeat() {
         val playerAlive = entities.any { it.faction == Faction.PLAYER }
         val enemyAlive = entities.any { it.faction == Faction.ENEMY }
-        if (!enemyAlive && status == GameStatus.PLAYING) {
+        if (status != GameStatus.PLAYING) return
+
+        val mission = activeMission
+        if (mode == GameMode.CAMPAIGN && mission != null) {
+            if (mission.objectiveType == CampaignObjectiveType.PROTECT_HERO_AND_CONQUER) {
+                val heroAlive = entities.any { it.faction == Faction.PLAYER && it.kind == EntityKind.HERO }
+                if (!heroAlive) {
+                    status = GameStatus.DEFEAT
+                    onSound?.invoke(SoundEvent.DEFEAT)
+                    return
+                }
+            }
+
+            val objectiveMet = when (mission.objectiveType) {
+                CampaignObjectiveType.DESTROY_ALL_ENEMIES,
+                CampaignObjectiveType.PROTECT_HERO_AND_CONQUER -> !enemyAlive
+                CampaignObjectiveType.GATHER_RESOURCES ->
+                    playerResources.food >= mission.objectiveTarget && playerResources.wood >= 400
+                CampaignObjectiveType.TRAIN_ARMY -> {
+                    val militaryCount = entities.count {
+                        it.faction == Faction.PLAYER &&
+                            it.kind.category == EntityCategory.UNIT &&
+                            it.kind != EntityKind.VILLAGER
+                    }
+                    militaryCount >= mission.objectiveTarget || !enemyAlive
+                }
+                CampaignObjectiveType.BUILD_CASTLE_OR_TOWER -> {
+                    val hasFort = entities.any {
+                        it.faction == Faction.PLAYER &&
+                            it.isConstructed &&
+                            (it.kind == EntityKind.WATCH_TOWER || it.kind == EntityKind.CASTLE)
+                    }
+                    hasFort || !enemyAlive
+                }
+            }
+
+            if (objectiveMet) {
+                status = GameStatus.VICTORY
+                onSound?.invoke(SoundEvent.VICTORY)
+                return
+            }
+        }
+
+        if (!enemyAlive) {
             status = GameStatus.VICTORY
             onSound?.invoke(SoundEvent.VICTORY)
-        } else if (!playerAlive && status == GameStatus.PLAYING) {
+        } else if (!playerAlive) {
             status = GameStatus.DEFEAT
             onSound?.invoke(SoundEvent.DEFEAT)
         }

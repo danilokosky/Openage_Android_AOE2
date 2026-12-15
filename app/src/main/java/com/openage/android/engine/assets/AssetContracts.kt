@@ -3,6 +3,13 @@ package com.openage.android.engine.assets
 import kotlinx.serialization.Serializable
 import java.io.File
 
+object ClassicPackDefaults {
+    const val FILE_ID: String = "1tZ_cvSekEqoAvZxerm5-eb7KbGKWyF4p"
+    const val SHARE_URL: String = "https://drive.google.com/file/d/1tZ_cvSekEqoAvZxerm5-eb7KbGKWyF4p/view?usp=drivesdk"
+    const val EXPECTED_SHA256: String = "9e8a0f12811ff3186610b5054d6ea7ef50661070ef0caa4b800dce47093ac6d1"
+    const val PACK_LABEL: String = "Pacote Clássico AoE2:DE (Age of Kings)"
+}
+
 @Serializable
 enum class SteamEdition(val displayName: String) {
     AOE2_DE("Age of Empires II: Definitive Edition (Steam)"),
@@ -21,9 +28,9 @@ data class AssetFileEntry(
 
 @Serializable
 data class SteamAssetManifest(
-    val schemaVersion: Int = 1,
+    val schemaVersion: Int = 2,
     val edition: SteamEdition = SteamEdition.AOE2_DE,
-    val sourceLabel: String = "Official Steam Extract",
+    val sourceLabel: String = ClassicPackDefaults.PACK_LABEL,
     val installedAtEpochMs: Long = 0L,
     val totalFiles: Int = 0,
     val totalBytes: Long = 0L,
@@ -35,7 +42,7 @@ sealed interface AssetInstallState {
 
     data class NotInstalled(
         val storagePath: String,
-        val detail: String = "No Steam asset pack installed yet. Procedural fallback active."
+        val detail: String = "Pacote de assets oficiais ainda não baixado. Modo procedural ativo."
     ) : AssetInstallState
 
     data class Downloading(
@@ -60,7 +67,11 @@ sealed interface AssetInstallState {
         val terrainCount: Int,
         val audioCount: Int,
         val genieArchiveCount: Int,
-        val storagePath: String
+        val storagePath: String,
+        val campaignCount: Int = 0,
+        val uiTextureCount: Int = 0,
+        val videoCount: Int = 0,
+        val localizationStringsCount: Int = 0
     ) : AssetInstallState
 
     data class Error(
@@ -71,8 +82,6 @@ sealed interface AssetInstallState {
 
 /**
  * Pluggable runtime downloader contract for official Steam-extracted AoE2 assets.
- * Implementations can pull archives from user-configured endpoints, local storage,
- * or custom Steam extraction pipelines without altering the UI or game engine.
  */
 interface AssetDownloadSource {
     val id: String
