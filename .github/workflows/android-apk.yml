@@ -2,9 +2,12 @@ name: Android APK Build
 
 on:
   push:
-    branches: [ main, master ]
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-android:
