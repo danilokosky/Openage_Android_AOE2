@@ -1,0 +1,5 @@
+{
+  "name": "openage",
+  "description": "Browser-playable isometric real-time strategy engine inspired by openage and the Genie Engine, featuring flow-field pathfinding, resource gathering, base building, combat, and a live map editor.",
+  "requestFramePermissions": []
+}
